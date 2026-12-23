@@ -17,10 +17,17 @@ app.use(cors());
 app.use(express.static(fileURLToPath(new URL("./public", import.meta.url))));
 
 // Satu instance, dibuat sekali (aman untuk request bersamaan)
+// Satu instance, dibuat sekali (aman untuk request bersamaan)
 let ytPromise;
+
 const getYT = () => (ytPromise ??= Innertube.create({
-  lang: "id", location: "ID", cache: new UniversalCache(true)
-}).catch((e) => { ytPromise = null; throw e; }));
+  lang: "id",
+  location: "ID",
+  cache: new UniversalCache(false)
+}).catch((e) => {
+  ytPromise = null;
+  throw e;
+}));
 
 // Cache + gabungkan request yang sama
 const cache = new Map();
