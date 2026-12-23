@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Musik API</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef0f7;--panel:#fff;--ink:#171a2e;--mute:#62667d;--accent:#3d3bd1;--line:#d6d9e8}
+@media(prefers-color-scheme:dark){:root{--bg:#12132a;--panel:#1c1e3b;--ink:#eef0ff;--mute:#a3a7c6;--accent:#9d9bff;--line:#31345a}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:720px;padding:20px 16px 260px;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+h1{font-size:32px;margin:0 0 12px;letter-spacing:-.03em}
+form{display:flex;gap:8px}
+input,button{font:inherit;border-radius:10px;border:1px solid var(--line);padding:11px 14px;background:var(--panel);color:var(--ink)}
+input{flex:1;min-width:0}
+button{cursor:pointer;color:var(--accent);font-weight:600}
+.row{display:flex;gap:12px;width:100%;text-align:left;margin-top:8px;padding:8px;color:var(--ink);font-weight:400}
+.row img{width:112px;height:63px;object-fit:cover;border-radius:6px}
+small{display:block;color:var(--mute)}
+#player{position:fixed;inset:auto 0 0;background:var(--panel);border-top:2px solid var(--accent);padding:12px 16px;max-height:55vh;overflow:auto}
+audio{width:100%;margin:8px 0}
+a{color:var(--accent);display:block;padding:4px 0}
+#more{width:100%;margin-top:12px}
+</style>
+<h1>Musik API</h1>
+<form id="f"><input id="q" placeholder="Cari lagu atau artis" required><button>Cari</button></form>
+<small id="status"></small>
+<div id="list"></div>
+<button id="more" hidden>Muat lagi</button>
+<div id="player" hidden></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, txt, props) => Object.assign(document.createElement(tag), { textContent: txt ?? "" }, props);
+let token, seq = 0, pick = 0;
+
+async function api(url) {
+  const r = await fetch(url), d = await r.json();
+  if (!d.success) throw new Error(d.message);
+  return d;
+}
+
+async function load(url, reset) {
+  const n = ++seq, t = performance.now();
+  $("status").textContent = "Mencari…";
+  $("more").disabled = true;
+  try {
+    const d = await api(url);
+    if (n !== seq) return;
+    if (reset) $("list").replaceChildren();
+    for (const v of d.results) {
+      const b = el("button", "", { className: "row", onclick: () => play(v.id) });
+      const info = el("div");
+      info.append(el("b", v.title),
+        el("small", v.channel.name + (v.channel.verified ? " ✓" : "")),
+        el("small", [v.duration, v.views, v.published].filter(Boolean).join(", ")));
+      b.append(el("img", "", { src: v.thumbnail, alt: "", loading: "lazy" }), info);
+      $("list").append(b);
+    }
+    token = d.nextPageToken;
+    $("more").hidden = !token;
+    $("status").textContent = $("list").children.length
+      ? `${$("list").children.length} hasil, ${Math.round(performance.now() - t)} ms`
+      : "Tidak ada hasil. Coba kata kunci lain.";
+  } catch (e) {
+    if (n === seq) $("status").textContent = e.message;
+  } finally {
+    if (n === seq) $("more").disabled = false;
+  }
+}
+
+async function play(id) {
+  const n = ++pick, box = $("player");
+  box.hidden = false;
+  box.textContent = "Mengambil stream…";
+  try {
+    const d = await api("/api/video/" + id);
+    if (n !== pick) return;
+    const { audio, video, audioVideo } = d.best;
+    box.replaceChildren(el("b", d.title),
+      el("small", `${d.channel.name}, ${Number(d.views || 0).toLocaleString("id")} x ditonton, ${d.formats.total} format, ${d.meta.fetchMs} ms`));
+    if (audio) box.append(el("audio", "", { src: "/api/play/" + id, controls: true, autoplay: true }));
+    for (const [label, f] of [["Audio", audio], ["Video saja", video], ["Audio dan video", audioVideo]]) {
+      if (f) box.append(el("a", `${label}: ${f.quality ?? ""} ${f.container} ${Math.round(f.bitrate / 1000)} kbps ${f.sizeMB ? f.sizeMB + " MB" : ""}`,
+        { href: f.url, target: "_blank", rel: "noreferrer" }));
+    }
+    box.append(el("button", "Tutup", { onclick: () => { pick++; box.replaceChildren(); box.hidden = true; } }));
+  } catch (e) {
+    if (n === pick) box.textContent = e.message;
+  }
+}
+
+$("f").onsubmit = (e) => { e.preventDefault(); load("/api/search?q=" + encodeURIComponent($("q").value), true); };
+$("more").onclick = () => load("/api/search/next?token=" + token);
+</script>
