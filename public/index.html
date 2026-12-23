@@ -1,93 +1,101 @@
 <!doctype html>
 <html lang="id">
+<head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Musik API</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Musik</title>
 <style>
-:root{color-scheme:light dark;--bg:#eef0f7;--panel:#fff;--ink:#171a2e;--mute:#62667d;--accent:#3d3bd1;--line:#d6d9e8}
-@media(prefers-color-scheme:dark){:root{--bg:#12132a;--panel:#1c1e3b;--ink:#eef0ff;--mute:#a3a7c6;--accent:#9d9bff;--line:#31345a}}
+:root{color-scheme:light dark;--bg:#eef1f6;--fg:#16203a;--mute:#5b6580;--line:#c9d0de;--accent:#2f4bd8;--on:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#121a30;--fg:#e8ecf7;--mute:#9aa5c3;--line:#2c3756;--accent:#f2c14e;--on:#121a30}}
 *{box-sizing:border-box}
-body{margin:0 auto;max-width:720px;padding:20px 16px 260px;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
-h1{font-size:32px;margin:0 0 12px;letter-spacing:-.03em}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif;padding-bottom:var(--player,0px)}
+main{max-width:640px;margin:auto;padding:16px}
+h1{font-size:2.5rem;margin:8px 0 16px}
 form{display:flex;gap:8px}
-input,button{font:inherit;border-radius:10px;border:1px solid var(--line);padding:11px 14px;background:var(--panel);color:var(--ink)}
+input,button{font:inherit;padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit}
 input{flex:1;min-width:0}
-button{cursor:pointer;color:var(--accent);font-weight:600}
-.row{display:flex;gap:12px;width:100%;text-align:left;margin-top:8px;padding:8px;color:var(--ink);font-weight:400}
-.row img{width:112px;height:63px;object-fit:cover;border-radius:6px}
-small{display:block;color:var(--mute)}
-#player{position:fixed;inset:auto 0 0;background:var(--panel);border-top:2px solid var(--accent);padding:12px 16px;max-height:55vh;overflow:auto}
-audio{width:100%;margin:8px 0}
-a{color:var(--accent);display:block;padding:4px 0}
-#more{width:100%;margin-top:12px}
+button{cursor:pointer}
+.primary{background:var(--accent);color:var(--on);border-color:var(--accent)}
+ul{list-style:none;padding:0}
+li{display:flex;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+li img{width:96px;height:54px;object-fit:cover;border-radius:4px;flex:none}
+li div{min-width:0;flex:1}
+li b{display:block;overflow-wrap:anywhere}
+small,#status{color:var(--mute)}
+.act{display:flex;gap:8px;margin-top:8px}
+.act button{padding:4px 14px}
+#player{position:fixed;left:0;right:0;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:12px 16px calc(12px + env(safe-area-inset-bottom))}
+#player audio,#player video{display:block;width:100%;max-width:640px;margin:8px auto 0;max-height:35vh}
 </style>
-<h1>Musik API</h1>
-<form id="f"><input id="q" placeholder="Cari lagu atau artis" required><button>Cari</button></form>
-<small id="status"></small>
-<div id="list"></div>
-<button id="more" hidden>Muat lagi</button>
-<div id="player" hidden></div>
+</head>
+<body>
+<main>
+  <h1>Musik</h1>
+  <form id="f">
+    <input id="q" type="search" placeholder="Cari lagu atau artis" aria-label="Cari lagu atau artis" required>
+    <button class="primary">Cari</button>
+  </form>
+  <p id="status" role="status"></p>
+  <ul id="list"></ul>
+  <button id="more" hidden>Muat lagi</button>
+</main>
+<div id="player" hidden><div id="now"></div><div id="media"></div></div>
 <script>
 const $ = (id) => document.getElementById(id);
-const el = (tag, txt, props) => Object.assign(document.createElement(tag), { textContent: txt ?? "" }, props);
-let token, seq = 0, pick = 0;
-
-async function api(url) {
-  const r = await fetch(url), d = await r.json();
-  if (!d.success) throw new Error(d.message);
-  return d;
-}
+const el = (tag, props = {}, ...kids) => {
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...kids);
+  return n;
+};
+let token = null, run = 0;
 
 async function load(url, reset) {
-  const n = ++seq, t = performance.now();
-  $("status").textContent = "Mencari…";
-  $("more").disabled = true;
+  const mine = ++run;
+  $("status").textContent = "Memuat…";
+  $("more").hidden = true;
+  if (reset) $("list").replaceChildren();
   try {
-    const d = await api(url);
-    if (n !== seq) return;
-    if (reset) $("list").replaceChildren();
-    for (const v of d.results) {
-      const b = el("button", "", { className: "row", onclick: () => play(v.id) });
-      const info = el("div");
-      info.append(el("b", v.title),
-        el("small", v.channel.name + (v.channel.verified ? " ✓" : "")),
-        el("small", [v.duration, v.views, v.published].filter(Boolean).join(", ")));
-      b.append(el("img", "", { src: v.thumbnail, alt: "", loading: "lazy" }), info);
-      $("list").append(b);
-    }
-    token = d.nextPageToken;
+    const data = await (await fetch(url)).json();
+    if (mine !== run) return;
+    if (!data.success) throw new Error(data.message);
+    for (const v of data.results) $("list").append(row(v));
+    token = data.nextPageToken;
     $("more").hidden = !token;
-    $("status").textContent = $("list").children.length
-      ? `${$("list").children.length} hasil, ${Math.round(performance.now() - t)} ms`
-      : "Tidak ada hasil. Coba kata kunci lain.";
+    $("status").textContent = $("list").children.length ? "" : "Tidak ada hasil. Coba kata kunci lain.";
   } catch (e) {
-    if (n === seq) $("status").textContent = e.message;
-  } finally {
-    if (n === seq) $("more").disabled = false;
+    if (mine !== run) return;
+    $("status").textContent = "Gagal memuat: " + e.message + ". Coba lagi.";
+    $("more").hidden = reset || !token;
   }
 }
 
-async function play(id) {
-  const n = ++pick, box = $("player");
-  box.hidden = false;
-  box.textContent = "Mengambil stream…";
-  try {
-    const d = await api("/api/video/" + id);
-    if (n !== pick) return;
-    const { audio, video, audioVideo } = d.best;
-    box.replaceChildren(el("b", d.title),
-      el("small", `${d.channel.name}, ${Number(d.views || 0).toLocaleString("id")} x ditonton, ${d.formats.total} format, ${d.meta.fetchMs} ms`));
-    if (audio) box.append(el("audio", "", { src: "/api/play/" + id, controls: true, autoplay: true }));
-    for (const [label, f] of [["Audio", audio], ["Video saja", video], ["Audio dan video", audioVideo]]) {
-      if (f) box.append(el("a", `${label}: ${f.quality ?? ""} ${f.container} ${Math.round(f.bitrate / 1000)} kbps ${f.sizeMB ? f.sizeMB + " MB" : ""}`,
-        { href: f.url, target: "_blank", rel: "noreferrer" }));
-    }
-    box.append(el("button", "Tutup", { onclick: () => { pick++; box.replaceChildren(); box.hidden = true; } }));
-  } catch (e) {
-    if (n === pick) box.textContent = e.message;
-  }
+function row(v) {
+  const info = el("div", {},
+    el("b", { textContent: v.title }),
+    el("small", { textContent: [v.channel.name, v.duration].filter(Boolean).join(", ") }),
+    el("div", { className: "act" },
+      el("button", { className: "primary", textContent: "Audio", onclick: () => play(v, "audio") }),
+      el("button", { textContent: "Video", onclick: () => play(v, "audiovideo") })));
+  return el("li", {}, el("img", { src: v.thumbnail || "", alt: "", loading: "lazy" }), info);
 }
 
-$("f").onsubmit = (e) => { e.preventDefault(); load("/api/search?q=" + encodeURIComponent($("q").value), true); };
-$("more").onclick = () => load("/api/search/next?token=" + token);
+function play(v, type) {
+  const media = el(type === "audio" ? "audio" : "video", {
+    controls: true, autoplay: true, playsInline: true,
+    src: `/api/play/${v.id}?type=${type}`
+  });
+  media.onerror = () => { $("now").textContent = "Tidak bisa diputar. Coba lagu lain atau cek log server."; };
+  $("now").textContent = v.title;
+  $("media").replaceChildren(media);
+  $("player").hidden = false;
+  document.body.style.setProperty("--player", $("player").offsetHeight + 60 + "px");
+}
+
+$("f").onsubmit = (e) => {
+  e.preventDefault();
+  load("/api/search?q=" + encodeURIComponent($("q").value.trim()), true);
+};
+$("more").onclick = () => load("/api/search/next?token=" + encodeURIComponent(token), false);
 </script>
+</body>
+</html>
