@@ -313,6 +313,7 @@ app.get("/", (req, res) => {
       "/api/search?token=<nextPageToken>",
       "/api/convert?url=<link atau id YouTube>&type=mp3",
       "/api/mp3?id=<id video>",
+      "/api/download?id=<id video>&type=mp3",
     ],
   });
 });
@@ -349,7 +350,12 @@ app.get("/api/convert", async (req, res) => {
     const result = ready && type === "mp3"
       ? { ...data, link: `${req.protocol}://${req.get("host")}/api/mp3?id=${id}` }
       : data;
-    res.status(ready ? 200 : 202).json({ success: ready, id, type, result });
+    const download = ready
+      ? `${req.protocol}://${req.get("host")}/api/download?id=${id}&type=${type}`
+      : null;
+    res.status(ready ? 200 : 202).json({
+      success: ready, id, type, result: download ? { ...result, download } : result,
+    });
   } catch (error) {
     const timeout = error.name === "TimeoutError";
     fail(res, timeout ? 504 : 502, timeout ? "Upstream terlalu lama merespons" : error.message);
@@ -411,6 +417,22 @@ app.get("/api/mp3", async (req, res) => {
     if (res.headersSent || abort.signal.aborted) return res.destroy();
     console.error(error);
     fail(res, 502, "Gagal memutar audio");
+  }
+});
+
+app.get("/api/download", async (req, res) => {
+  const id = getVideoId(req.query.id || req.query.url);
+  const type = String(req.query.type || "mp3").toLowerCase();
+  if (!id) return fail(res, 400, "Parameter id/url tidak valid");
+  if (!["mp3", "mp4"].includes(type)) return fail(res, 400, "type harus mp3 atau mp4");
+
+  try {
+    const { data } = await convert(id, type);
+    if (!isReady(data)) return fail(res, 202, "File masih diproses, coba lagi");
+    res.redirect(302, data.link);
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil link unduhan");
   }
 });
 
