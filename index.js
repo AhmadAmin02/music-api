@@ -1,3 +1,4 @@
+import { waitUntil } from "@vercel/functions";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import express from "express";
@@ -43,7 +44,8 @@ function getClient() {
     lang: "id",
     location: "ID",
     retrieve_player: false,          // tidak perlu untuk pencarian
-    generate_session_locally: true,  // hemat 1 request saat cold start
+    generate_session_locally: true,
+    retrieve_innertube_config: false, // hemat 1 request lagi  // hemat 1 request saat cold start
   }).catch((error) => {
     client = undefined;
     throw error;
@@ -201,15 +203,17 @@ async function fetchBatch(query, continuation) {
   return extract(response.data);
 }
 
-const encode = (state) => Buffer.from(JSON.stringify(state)).toString("base64url");
+// Token halaman berisi posisi pencarian, jadi tidak disimpan di server
+const createToken = (state) =>
+  Buffer.from(JSON.stringify(state)).toString("base64url");
 
-function decodeToken(token) {
+function readToken(token) {
   try {
     const s = JSON.parse(Buffer.from(token, "base64url").toString());
     const valid =
       typeof s.q === "string" && s.q.length <= 200 &&
       (s.c === null || typeof s.c === "string") &&
-      Number.isInteger(s.o) && s.o >= 0 && s.o < 100 &&
+      Number.isInteger(s.o) && s.o >= 0 &&
       Number.isInteger(s.p) && s.p >= 1;
     return valid ? s : null;
   } catch {
@@ -217,26 +221,50 @@ function decodeToken(token) {
   }
 }
 
-async function search({ q, c = null, o = 0, p = 1 }) {
-  const key = c ? `c:${c}` : `q:${q.toLowerCase()}`;
-  const { data, source } = await searchCache(
-    key,
+const loadBatch = (q, c) =>
+  searchCache(
+    c ? `c:${c}` : `q:${q.toLowerCase()}`,
     () => fetchBatch(q, c),
     (d) => d.videos.length > 0,
   );
 
-  const results = data.videos.slice(o, o + PAGE_SIZE);
-  let nextState = null;
-  if (o + PAGE_SIZE < data.videos.length) nextState = { q, c, o: o + PAGE_SIZE, p: p + 1 };
-  else if (data.next) nextState = { q, c: data.next, o: 0, p: p + 1 };
+// Siapkan batch untuk halaman berikutnya sebelum diminta
+async function prefetch(q, { c, o }) {
+  const { data } = await loadBatch(q, c);
+  if (data.videos.length - o < PAGE_SIZE && data.next) await loadBatch(q, data.next);
+}
+
+async function search({ q, c = null, o = 0, p = 1 }) {
+  const results = new Map();
+  let source = "HIT";
+  let state = { q, c, o };
+
+  // Sambung ke batch berikutnya sampai genap 10 atau hasil habis
+  // (maks. 5 batch per halaman sebagai pengaman)
+  for (let i = 0; i < 5 && state && results.size < PAGE_SIZE; i++) {
+    const batch = await loadBatch(q, state.c);
+    if (batch.source === "MISS") source = "MISS";
+    const { videos, next } = batch.data;
+
+    let offset = state.o;
+    while (offset < videos.length && results.size < PAGE_SIZE) {
+      results.set(videos[offset].id, videos[offset]);
+      offset++;
+    }
+
+    if (offset < videos.length) state = { q, c: state.c, o: offset };
+    else state = next ? { q, c: next, o: 0 } : null;
+  }
+
+  if (state && results.size) waitUntil(prefetch(q, state).catch(() => {}));
 
   return {
     source,
     query: q,
     page: p,
-    total: results.length,
-    nextPageToken: nextState && encode(nextState),
-    results,
+    total: results.size,
+    nextPageToken: state && results.size ? createToken({ ...state, p: p + 1 }) : null,
+    results: [...results.values()],
   };
 }
 
@@ -297,9 +325,10 @@ app.use((req, res, next) => {
   next();
 });
 
-function cdnCache(res, seconds) {
+function cdnCache(res, seconds, stale = 0) {
   res.set("Cache-Control", "public, max-age=60");
-  res.set("Vercel-CDN-Cache-Control", `max-age=${seconds}`);
+  const swr = stale ? `, stale-while-revalidate=${stale}` : "";
+  res.set("Vercel-CDN-Cache-Control", `max-age=${seconds}${swr}`);
 }
 
 const fail = (res, status, message) =>
@@ -310,7 +339,7 @@ app.get("/", (req, res) => {
     success: true,
     endpoints: [
       "/api/search?q=<kata kunci>",
-      "/api/search?token=<nextPageToken>",
+      "/api/search/next?token=<nextPageToken>",
       "/api/convert?url=<link atau id YouTube>&type=mp3",
       "/api/mp3?id=<id video>",
       "/api/download?id=<id video>&type=mp3",
@@ -318,21 +347,28 @@ app.get("/", (req, res) => {
   });
 });
 
-app.get("/api/search", async (req, res) => {
-  const { token } = req.query;
-  const q = String(req.query.q || "").trim();
-  const state = token ? decodeToken(String(token)) : q && q.length <= 200 ? { q } : null;
-  if (!state) return fail(res, 400, "Parameter q atau token tidak valid");
-
+async function sendSearch(res, state) {
   try {
     const { source, ...data } = await search(state);
-    if (data.total) cdnCache(res, 600);
+    if (data.total) cdnCache(res, 600, 3600); // hasil lama tampil dulu, diperbarui di belakang
     res.set("X-Cache", source);
     res.json({ success: true, ...data });
   } catch (error) {
     console.error(error);
     fail(res, 502, "Pencarian YouTube gagal");
   }
+}
+
+app.get("/api/search", async (req, res) => {
+  const q = String(req.query.q || "").trim();
+  if (!q || q.length > 200) return fail(res, 400, "Parameter q tidak valid");
+  await sendSearch(res, { q });
+});
+
+app.get("/api/search/next", async (req, res) => {
+  const state = readToken(String(req.query.token || ""));
+  if (!state) return fail(res, 400, "Token tidak valid atau kedaluwarsa");
+  await sendSearch(res, state);
 });
 
 app.get("/api/convert", async (req, res) => {
