@@ -1,256 +1,247 @@
 import express from "express";
-import cors from "cors";
-import { Ytdl, parseVideoId } from "@distube/ytdl-core";
-import { pipeline } from "node:stream/promises";
-import { fileURLToPath } from "node:url";
+import { Innertube } from "youtubei.js";
 
-const PORT = process.env.PORT || 3000;
-const MIN = 60_000;
-const PAGE_SIZE = 20;
-const MAX_RESULTS = 60;
-const CHUNK = 1 << 20;
+// ===== Cache =====
+// Cache memori + penggabungan request yang sama
+function createCache({ ttl, max = 500 }) {
+  const store = new Map();
+  const pending = new Map();
 
-const app = express();
-app.use(cors());
-app.use(express.static(fileURLToPath(new URL("./public", import.meta.url))));
+  return async function cached(key, load, canStore = () => true) {
+    const hit = store.get(key);
+    if (hit && hit.expires > Date.now()) return { data: hit.data, source: "HIT" };
+    store.delete(key);
 
-// Satu instance untuk semua request (PO token dibuat otomatis oleh library)
-const yt = new Ytdl({ lang: "id", country: "ID" });
-
-// Cache + gabungkan request yang sama
-const cache = new Map();
-function cached(key, ttl, fn) {
-  const hit = cache.get(key);
-  if (hit && hit.exp > Date.now()) return hit.value;
-  const value = fn();
-  cache.set(key, { value, exp: Date.now() + ttl });
-  value.catch(() => cache.delete(key));
-  if (cache.size > 500) cache.delete(cache.keys().next().value);
-  return value;
-}
-setInterval(() => {
-  for (const [k, v] of cache) if (v.exp < Date.now()) cache.delete(k);
-}, MIN).unref();
-
-const fail = (status, message) => Object.assign(new Error(message), { status });
-const bestThumb = (list) =>
-  [...(list ?? [])].sort((a, b) => (b.width || 0) - (a.width || 0))[0]?.url ?? null;
-const clock = (s) => {
-  if (s == null) return null;
-  const h = Math.floor(s / 3600);
-  const m = Math.floor(s / 60) % 60;
-  const sec = String(s % 60).padStart(2, "0");
-  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
-};
-
-// ---------- Pencarian ----------
-function card(v) {
-  return {
-    id: v.id,
-    title: v.title ?? "",
-    channel: {
-      id: v.author?.id ?? null,
-      name: v.author?.name ?? "",
-      avatar: bestThumb(v.author?.thumbnails),
-      verified: Boolean(v.author?.verified)
-    },
-    thumbnail: bestThumb(v.thumbnails),
-    duration: clock(v.lengthSeconds),
-    durationSeconds: v.lengthSeconds ?? null,
-    views: v.viewCount ?? null,
-    published: null,
-    description: null,
-    url: `https://www.youtube.com/watch?v=${v.id}`,
-    streamEndpoint: `/api/video/${v.id}`
-  };
-}
-
-// Token berisi kata kunci + posisi, jadi tetap jalan walau instance Vercel berganti
-function page(all, query, offset) {
-  const results = all.slice(offset, offset + PAGE_SIZE);
-  const next = offset + PAGE_SIZE;
-  const nextPageToken = next < all.length
-    ? Buffer.from(JSON.stringify([query, next])).toString("base64url")
-    : null;
-  return { query, total: results.length, results, nextPageToken };
-}
-
-const searchAll = (q) => cached(`q:${q.toLowerCase()}`, 5 * MIN, async () =>
-  (await yt.search(q, { limit: MAX_RESULTS })).map(card));
-
-// ---------- Video & audio ----------
-const playable = (f) => !f.isDrm && !f.isOtf;
-const isOriginal = (f) => (f.audioTrack?.audioIsDefault === false ? 0 : 1);
-const byAudio = (a, b) =>
-  isOriginal(b) - isOriginal(a) || (b.bitrate || 0) - (a.bitrate || 0);
-const byVideo = (a, b) =>
-  (b.height || 0) - (a.height || 0) || (b.fps || 0) - (a.fps || 0) ||
-  (b.bitrate || 0) - (a.bitrate || 0);
-
-const groups = (formats) => {
-  const ok = formats.filter(playable);
-  return {
-    audio: ok.filter((f) => f.hasAudio && !f.hasVideo).sort(byAudio),
-    video: ok.filter((f) => f.hasVideo && !f.hasAudio).sort(byVideo),
-    audioVideo: ok.filter((f) => f.hasVideo && f.hasAudio).sort(byVideo)
-  };
-};
-
-const getInfo = (id) => cached(`v:${id}`, 30 * MIN, () => yt.getInfo(id));
-
-function format(f, id) {
-  const size = Number(f.contentLength) || null;
-  return {
-    itag: f.itag,
-    mimeType: f.mimeType,
-    container: f.container ?? null,
-    codecs: f.codecs ?? null,
-    quality: f.qualityLabel ?? f.audioQuality ?? null,
-    width: f.width ?? null,
-    height: f.height ?? null,
-    fps: f.fps ?? null,
-    bitrate: f.averageBitrate ?? f.bitrate ?? null,
-    sampleRate: f.audioSampleRate ?? null,
-    channels: f.audioChannels ?? null,
-    size,
-    sizeMB: size ? +(size / 1048576).toFixed(2) : null,
-    hasAudio: f.hasAudio,
-    hasVideo: f.hasVideo,
-    url: `/api/play/${id}?itag=${f.itag}`
-  };
-}
-
-async function loadVideo(id) {
-  const started = Date.now();
-  const info = await getInfo(id);
-  const d = info.videoDetails;
-  const g = groups(info.formats);
-  const audio = g.audio.map((f) => format(f, id));
-  const video = g.video.map((f) => format(f, id));
-  const muxed = g.audioVideo.map((f) => format(f, id));
-  return {
-    id,
-    title: d.title,
-    channel: { id: d.author?.id ?? null, name: d.author?.name ?? null },
-    durationSeconds: d.lengthSeconds ?? null,
-    views: d.viewCount ?? null,
-    likes: d.likes ?? null,
-    category: d.category ?? null,
-    isLive: Boolean(d.isLive),
-    keywords: d.keywords ?? [],
-    description: d.description ?? "",
-    thumbnail: bestThumb(d.thumbnails),
-    url: `https://www.youtube.com/watch?v=${id}`,
-    best: { audio: audio[0] ?? null, video: video[0] ?? null, audioVideo: muxed[0] ?? null },
-    formats: {
-      total: audio.length + video.length + muxed.length,
-      audio, video, audioVideo: muxed
-    },
-    meta: {
-      client: info.client,
-      fetchMs: Date.now() - started,
-      expiresAt: info.expiresAt ?? null
+    if (!pending.has(key)) {
+      const job = load()
+        .then((data) => {
+          if (canStore(data)) {
+            if (store.size >= max) store.delete(store.keys().next().value);
+            store.set(key, { data, expires: Date.now() + ttl });
+          }
+          return data;
+        })
+        .finally(() => pending.delete(key));
+      pending.set(key, job);
     }
+    return { data: await pending.get(key), source: "MISS" };
   };
 }
 
-// ---------- Route ----------
-const STATUS = { PRIVATE: 403, AGE_RESTRICTED: 403, NO_FORMAT: 404 };
+// ===== Pencarian =====
+const PAGE_SIZE = 10;
+const VIDEOS_ONLY = "EgIQAQ=="; // filter YouTube: hanya video
+const searchCache = createCache({ ttl: 10 * 60 * 1000, max: 200 });
 
-const route = (fn) => async (req, res) => {
-  const t = performance.now();
+let client;
+function getClient() {
+  client ??= Innertube.create({
+    lang: "id",
+    location: "ID",
+    retrieve_player: false,          // tidak perlu untuk pencarian
+    generate_session_locally: true,  // hemat 1 request saat cold start
+  }).catch((error) => {
+    client = undefined;
+    throw error;
+  });
+  return client;
+}
+getClient().catch(() => {}); // pemanasan sejak cold start
+
+const text = (node) =>
+  node?.simpleText ?? node?.runs?.map((r) => r.text).join("") ?? null;
+
+// Ambil video dan token lanjutan langsung dari JSON mentah
+function extract(raw) {
+  const videos = new Map();
+  let next = null;
+
+  (function walk(node) {
+    if (!node || typeof node !== "object") return;
+    const v = node.videoRenderer;
+    if (v?.videoId) {
+      videos.set(v.videoId, {
+        id: v.videoId,
+        title: text(v.title),
+        url: `https://www.youtube.com/watch?v=${v.videoId}`,
+        channel: text(v.ownerText),
+        duration: text(v.lengthText),
+        views: text(v.viewCountText),
+        published: text(v.publishedTimeText),
+        thumbnail: v.thumbnail?.thumbnails?.at(-1)?.url ?? null,
+      });
+      return;
+    }
+    const token =
+      node.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+    if (token) next = token;
+    Object.values(node).forEach(walk);
+  })(raw);
+
+  return { videos: [...videos.values()], next };
+}
+
+async function fetchBatch(query, continuation) {
+  const yt = await getClient();
+  const body = continuation ? { continuation } : { query, params: VIDEOS_ONLY };
+  const response = await yt.actions.execute("/search", { ...body, parse: false });
+  return extract(response.data);
+}
+
+const encode = (state) => Buffer.from(JSON.stringify(state)).toString("base64url");
+
+function decodeToken(token) {
   try {
-    const data = await fn(req);
-    res.set("Server-Timing", `total;dur=${(performance.now() - t).toFixed(0)}`);
-    res.json({ success: true, ...data });
-  } catch (e) {
-    console.error(e.code ?? "", e.message);
-    const status = e.status ?? STATUS[e.code] ?? (e.code ? 502 : 500);
-    res.status(status).json({
-      success: false,
-      code: e.code ?? null,
-      message: e.status ? e.message : "Gagal mengambil data"
-    });
-  }
-};
-
-const checkId = (id) => {
-  if (!/^[\w-]{11}$/.test(id) || !parseVideoId(id)) throw fail(400, "ID video tidak valid");
-  return id;
-};
-
-app.get("/api/status", route(async () => ({
-  name: "Musik API", status: "online", uptime: Math.round(process.uptime()), cached: cache.size,
-  endpoints: ["/api/search?q=", "/api/search/next?token=", "/api/video/:id",
-    "/api/play/:id?type=audio|video|audiovideo"]
-})));
-
-app.get("/api/search", route(async (req) => {
-  const q = String(req.query.q ?? "").trim();
-  if (!q) throw fail(400, "Parameter q wajib diisi");
-  return page(await searchAll(q), q, 0);
-}));
-
-app.get("/api/search/next", route(async (req) => {
-  let q, offset;
-  try {
-    [q, offset] = JSON.parse(Buffer.from(String(req.query.token), "base64url"));
+    const s = JSON.parse(Buffer.from(token, "base64url").toString());
+    const valid =
+      typeof s.q === "string" && s.q.length <= 200 &&
+      (s.c === null || typeof s.c === "string") &&
+      Number.isInteger(s.o) && s.o >= 0 && s.o < 100 &&
+      Number.isInteger(s.p) && s.p >= 1;
+    return valid ? s : null;
   } catch {
-    throw fail(400, "Token tidak valid");
+    return null;
   }
-  if (typeof q !== "string" || !q || !Number.isInteger(offset) || offset < 0) {
-    throw fail(400, "Token tidak valid");
-  }
-  return page(await searchAll(q), q, offset);
-}));
+}
 
-app.get("/api/video/:id", route(async (req) => loadVideo(checkId(req.params.id))));
+async function search({ q, c = null, o = 0, p = 1 }) {
+  const key = c ? `c:${c}` : `q:${q.toLowerCase()}`;
+  const { data, source } = await searchCache(
+    key,
+    () => fetchBatch(q, c),
+    (d) => d.videos.length > 0,
+  );
 
-// Putar lewat server: default audio, ?type=video, ?type=audiovideo, atau ?itag=
-app.get("/api/play/:id", async (req, res) => {
+  const results = data.videos.slice(o, o + PAGE_SIZE);
+  let nextState = null;
+  if (o + PAGE_SIZE < data.videos.length) nextState = { q, c, o: o + PAGE_SIZE, p: p + 1 };
+  else if (data.next) nextState = { q, c: data.next, o: 0, p: p + 1 };
+
+  return {
+    source,
+    query: q,
+    page: p,
+    total: results.length,
+    nextPageToken: nextState && encode(nextState),
+    results,
+  };
+}
+
+// ===== Converter =====
+const UPSTREAM = "https://ht.flvto.online/converter";
+const TTL_SECONDS = Number(process.env.CACHE_TTL_SECONDS || 1800);
+const convertCache = createCache({ ttl: TTL_SECONDS * 1000 });
+
+const isReady = (data) => data?.status === "ok" && Boolean(data.link);
+
+function getVideoId(input = "") {
+  const value = String(input).trim();
+  if (/^[\w-]{11}$/.test(value)) return value;
   try {
-    const id = checkId(req.params.id);
-    const info = await getInfo(id);
-    const g = groups(info.formats);
-    const type = { video: "video", audiovideo: "audioVideo" }[req.query.type] ?? "audio";
-    const list = req.query.itag
-      ? [...g.audio, ...g.video, ...g.audioVideo].filter((f) => f.itag === Number(req.query.itag))
-      : g[type];
-    // utamakan format yang bisa di-seek (punya URL dan ukuran)
-    const f = list.find((x) => x.url && x.contentLength) ?? list[0];
-    if (!f) return res.sendStatus(404);
-
-    const size = f.url ? Number(f.contentLength) || 0 : 0;
-    const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? "");
-    let range;
-    res.type(f.mimeType.split(";")[0]);
-
-    if (size) {
-      res.set("Accept-Ranges", "bytes");
-      if (m) {
-        const start = Number(m[1]);
-        const end = Math.min(m[2] ? Number(m[2]) : size - 1, start + CHUNK - 1, size - 1);
-        if (start > end) return res.status(416).set("Content-Range", `bytes */${size}`).end();
-        range = { start, end };
-        res.status(206).set("Content-Range", `bytes ${start}-${end}/${size}`);
-        res.set("Content-Length", String(end - start + 1));
-      } else {
-        res.set("Content-Length", String(size));
-      }
+    const url = new URL(value);
+    const host = url.hostname.replace(/^(www|m|music)\./, "");
+    let id = null;
+    if (host === "youtu.be") id = url.pathname.split("/")[1];
+    else if (host === "youtube.com") {
+      id = url.searchParams.get("v")
+        || url.pathname.match(/^\/(?:shorts|embed|live)\/([\w-]{11})/)?.[1];
     }
+    return /^[\w-]{11}$/.test(id || "") ? id : null;
+  } catch {
+    return null;
+  }
+}
 
-    await pipeline(yt.open(info, f).read(range ? { range } : {}), res);
-  } catch (e) {
-    if (e.code === "ERR_STREAM_PREMATURE_CLOSE") return; // pemutar menutup koneksi
-    console.error(e.code ?? "", e.message);
-    cache.delete(`v:${req.params.id}`);
-    if (!res.headersSent) res.sendStatus(e.status ?? STATUS[e.code] ?? 502);
-    else res.destroy();
+async function fetchUpstream(id, fileType) {
+  const response = await fetch(UPSTREAM, {
+    method: "POST",
+    signal: AbortSignal.timeout(8000),
+    headers: {
+      Accept: "application/json, text/plain, */*",
+      "Content-Type": "application/json",
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      Referer: "https://ht.flvto.online/",
+      Origin: "https://ht.flvto.online",
+    },
+    body: JSON.stringify({ id, fileType }),
+  });
+  if (!response.ok) throw new Error(`Upstream HTTP ${response.status}`);
+  return response.json();
+}
+
+const convert = (id, type) =>
+  convertCache(`${id}:${type}`, () => fetchUpstream(id, type), isReady);
+
+// ===== API =====
+const app = express();
+app.disable("x-powered-by");
+
+app.use((req, res, next) => {
+  res.set("Access-Control-Allow-Origin", "*");
+  res.set("Cache-Control", "no-store");
+  next();
+});
+
+function cdnCache(res, seconds) {
+  res.set("Cache-Control", "public, max-age=60");
+  res.set("Vercel-CDN-Cache-Control", `max-age=${seconds}`);
+}
+
+const fail = (res, status, message) =>
+  res.status(status).json({ success: false, message });
+
+app.get("/", (req, res) => {
+  res.json({
+    success: true,
+    endpoints: [
+      "/api/search?q=<kata kunci>",
+      "/api/search?token=<nextPageToken>",
+      "/api/convert?url=<link atau id YouTube>&type=mp3",
+    ],
+  });
+});
+
+app.get("/api/search", async (req, res) => {
+  const { token } = req.query;
+  const q = String(req.query.q || "").trim();
+  const state = token ? decodeToken(String(token)) : q && q.length <= 200 ? { q } : null;
+  if (!state) return fail(res, 400, "Parameter q atau token tidak valid");
+
+  try {
+    const { source, ...data } = await search(state);
+    if (data.total) cdnCache(res, 600);
+    res.set("X-Cache", source);
+    res.json({ success: true, ...data });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Pencarian YouTube gagal");
   }
 });
 
-// Di Vercel app cukup diekspor; listen hanya untuk lokal
+app.get("/api/convert", async (req, res) => {
+  const id = getVideoId(req.query.url || req.query.id);
+  const type = String(req.query.type || "mp3").toLowerCase();
+  if (!id) return fail(res, 400, "Parameter url/id tidak valid");
+  if (!["mp3", "mp4"].includes(type)) return fail(res, 400, "type harus mp3 atau mp4");
+
+  try {
+    const { data, source } = await convert(id, type);
+    const ready = isReady(data);
+    if (ready) cdnCache(res, TTL_SECONDS);
+    res.set("X-Cache", source);
+    res.status(ready ? 200 : 202).json({ success: ready, id, type, result: data });
+  } catch (error) {
+    const timeout = error.name === "TimeoutError";
+    fail(res, timeout ? 504 : 502, timeout ? "Upstream terlalu lama merespons" : error.message);
+  }
+});
+
+app.use((req, res) => fail(res, 404, "Endpoint tidak ditemukan"));
+
 if (!process.env.VERCEL) {
-  app.listen(PORT, () => console.log(`Musik API berjalan di http://localhost:${PORT}`));
+  const port = process.env.PORT || 3000;
+  app.listen(port, () => console.log(`http://localhost:${port}`));
 }
+
 export default app;
