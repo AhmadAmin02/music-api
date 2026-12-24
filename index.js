@@ -51,6 +51,124 @@ getClient().catch(() => {}); // pemanasan sejak cold start
 const text = (node) =>
   node?.simpleText ?? node?.runs?.map((r) => r.text).join("") ?? null;
 
+// "3.45" / "1:02:03" -> detik
+function toSeconds(value) {
+  if (!value || !/^\d+([.:]\d{1,2}){1,2}$/.test(value)) return null;
+  return value.split(/[.:]/).reduce((total, n) => total * 60 + Number(n), 0);
+}
+
+const clock = (seconds) => {
+  if (seconds === null) return null;
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = String(seconds % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+};
+
+// "1.234.567 x ditonton" -> 1234567
+function toViews(value) {
+  const digits = value?.match(/\d[\d.,]*/)?.[0].replace(/\D/g, "");
+  return digits ? Number(digits) : null;
+}
+
+const UNITS = {
+  detik: "second", second: "second", menit: "minute", minute: "minute",
+  jam: "hour", hour: "hour", hari: "day", day: "day", minggu: "week", week: "week",
+  bulan: "month", month: "month", tahun: "year", year: "year",
+};
+const SECONDS = { second: 1, minute: 60, hour: 3600, day: 86400, week: 604800 };
+
+// d/m/yyyy zona WIB
+function formatDate(date) {
+  const wib = new Date(date.getTime() + 7 * 3600 * 1000);
+  return `${wib.getUTCDate()}/${wib.getUTCMonth() + 1}/${wib.getUTCFullYear()}`;
+}
+
+// "2 tahun yang lalu" -> perkiraan timestamp (ms) dan tanggal WIB
+function toPublished(value) {
+  const match = value?.toLowerCase().match(
+    /(\d+)\s*(detik|menit|jam|hari|minggu|bulan|tahun|second|minute|hour|day|week|month|year)/,
+  );
+  if (!match) return { publishedTimestamp: null, publishedDate: null };
+
+  const amount = Number(match[1]);
+  const unit = UNITS[match[2]];
+  const date = new Date();
+  if (unit === "month") date.setUTCMonth(date.getUTCMonth() - amount);
+  else if (unit === "year") date.setUTCFullYear(date.getUTCFullYear() - amount);
+  else date.setTime(date.getTime() - amount * SECONDS[unit] * 1000);
+
+  return { publishedTimestamp: date.getTime(), publishedDate: formatDate(date) };
+}
+
+// Susun semua informasi yang tersedia di videoRenderer
+function toVideo(v) {
+  const badges = (v.badges ?? []).map((b) => b.metadataBadgeRenderer).filter(Boolean);
+  const ownerBadges = (v.ownerBadges ?? []).map((b) => b.metadataBadgeRenderer?.style);
+  const overlays = (v.thumbnailOverlays ?? []).map(
+    (o) => o.thumbnailOverlayTimeStatusRenderer?.style,
+  );
+  const published = text(v.publishedTimeText);
+  const viewText = text(v.viewCountText);
+
+  const isLive =
+    badges.some((b) => b.style === "BADGE_STYLE_TYPE_LIVE_NOW") || overlays.includes("LIVE");
+  const isUpcoming = Boolean(v.upcomingEventData);
+  const isStreamed = /^(streaming|di-?streaming|disiarkan|streamed)/i.test(published ?? "");
+  const isShort =
+    overlays.includes("SHORTS") || Boolean(v.navigationEndpoint?.reelWatchEndpoint);
+
+  const start = Number(v.upcomingEventData?.startTime) * 1000 || null;
+  const duration = isLive || isUpcoming ? null : toSeconds(text(v.lengthText));
+
+  const owner = v.ownerText?.runs?.[0]?.navigationEndpoint?.browseEndpoint;
+  const avatar =
+    v.channelThumbnailSupportedRenderers?.channelThumbnailWithLinkRenderer?.thumbnail
+      ?.thumbnails;
+  const snippet =
+    v.detailedMetadataSnippets?.[0]?.snippetText ?? v.descriptionSnippet;
+
+  return {
+    id: v.videoId,
+    type: isLive ? "live" : isUpcoming ? "upcoming" : isStreamed ? "streamed"
+      : isShort ? "short" : "video",
+    title: text(v.title),
+    description: text(snippet),
+    url: `https://www.youtube.com/watch?v=${v.videoId}`,
+    isLive,
+    isUpcoming,
+    isStreamed,
+    isShort,
+    duration,
+    durationText: clock(duration),
+    views: isLive || isUpcoming ? null : toViews(viewText),
+    viewsShort: text(v.shortViewCountText),
+    watching: isLive ? toViews(viewText) : null,
+    waiting: isUpcoming ? toViews(viewText) : null,
+    scheduledTimestamp: start,
+    scheduledDate: start ? formatDate(new Date(start)) : null,
+    published,
+    ...toPublished(published),
+    badges: badges.map((b) => b.label).filter(Boolean),
+    channel: {
+      id: owner?.browseId ?? null,
+      name: text(v.ownerText),
+      url: owner?.canonicalBaseUrl
+        ? `https://www.youtube.com${owner.canonicalBaseUrl}`
+        : null,
+      avatar: avatar?.at(-1)?.url ?? null,
+      verified: ownerBadges.some((style) => style?.includes("VERIFIED")),
+      isArtist: ownerBadges.includes("BADGE_STYLE_TYPE_VERIFIED_ARTIST"),
+    },
+    thumbnail: v.thumbnail?.thumbnails?.at(-1)?.url ?? null,
+    thumbnailMax: `https://i.ytimg.com/vi_webp/${v.videoId}/maxresdefault.webp`,
+    thumbnails: v.thumbnail?.thumbnails ?? [],
+    preview:
+      v.richThumbnail?.movingThumbnailRenderer?.movingThumbnailDetails?.thumbnails?.[0]
+        ?.url ?? null,
+  };
+}
+
 // Ambil video dan token lanjutan langsung dari JSON mentah
 function extract(raw) {
   const videos = new Map();
@@ -60,16 +178,7 @@ function extract(raw) {
     if (!node || typeof node !== "object") return;
     const v = node.videoRenderer;
     if (v?.videoId) {
-      videos.set(v.videoId, {
-        id: v.videoId,
-        title: text(v.title),
-        url: `https://www.youtube.com/watch?v=${v.videoId}`,
-        channel: text(v.ownerText),
-        duration: text(v.lengthText),
-        views: text(v.viewCountText),
-        published: text(v.publishedTimeText),
-        thumbnail: v.thumbnail?.thumbnails?.at(-1)?.url ?? null,
-      });
+      videos.set(v.videoId, toVideo(v));
       return;
     }
     const token =
