@@ -1,3 +1,5 @@
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import express from "express";
 import { Innertube } from "youtubei.js";
 
@@ -7,7 +9,7 @@ function createCache({ ttl, max = 500 }) {
   const store = new Map();
   const pending = new Map();
 
-  return async function cached(key, load, canStore = () => true) {
+  async function cached(key, load, canStore = () => true) {
     const hit = store.get(key);
     if (hit && hit.expires > Date.now()) return { data: hit.data, source: "HIT" };
     store.delete(key);
@@ -25,7 +27,9 @@ function createCache({ ttl, max = 500 }) {
       pending.set(key, job);
     }
     return { data: await pending.get(key), source: "MISS" };
-  };
+  }
+  cached.delete = (key) => store.delete(key);
+  return cached;
 }
 
 // ===== Pencarian =====
@@ -285,6 +289,7 @@ const convert = (id, type) =>
 // ===== API =====
 const app = express();
 app.disable("x-powered-by");
+app.set("trust proxy", true); // supaya req.protocol = https di Vercel
 
 app.use((req, res, next) => {
   res.set("Access-Control-Allow-Origin", "*");
@@ -307,6 +312,7 @@ app.get("/", (req, res) => {
       "/api/search?q=<kata kunci>",
       "/api/search?token=<nextPageToken>",
       "/api/convert?url=<link atau id YouTube>&type=mp3",
+      "/api/mp3?id=<id video>",
     ],
   });
 });
@@ -339,10 +345,72 @@ app.get("/api/convert", async (req, res) => {
     const ready = isReady(data);
     if (ready) cdnCache(res, TTL_SECONDS);
     res.set("X-Cache", source);
-    res.status(ready ? 200 : 202).json({ success: ready, id, type, result: data });
+    // Ganti link unduhan asli dengan endpoint pemutar kita
+    const result = ready && type === "mp3"
+      ? { ...data, link: `${req.protocol}://${req.get("host")}/api/mp3?id=${id}` }
+      : data;
+    res.status(ready ? 200 : 202).json({ success: ready, id, type, result });
   } catch (error) {
     const timeout = error.name === "TimeoutError";
     fail(res, timeout ? 504 : 502, timeout ? "Upstream terlalu lama merespons" : error.message);
+  }
+});
+
+// Ambil file audio; Range diteruskan supaya bisa di-seek
+async function openAudio(link, range, signal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000); // hanya untuk menunggu header
+  try {
+    return await fetch(link, {
+      signal: AbortSignal.any([signal, controller.signal]),
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
+        Referer: "https://ht.flvto.online/",
+        ...(range && { Range: range }),
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get("/api/mp3", async (req, res) => {
+  const id = getVideoId(req.query.id || req.query.url);
+  if (!id) return fail(res, 400, "Parameter id tidak valid");
+
+  const abort = new AbortController();
+  res.on("close", () => abort.abort());
+
+  try {
+    let upstream;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { data } = await convert(id, "mp3");
+      if (!isReady(data)) return fail(res, 202, "Audio masih diproses, coba lagi");
+      upstream = await openAudio(data.link, req.headers.range, abort.signal);
+      const isFile = !upstream.headers.get("content-type")?.includes("text/html");
+      if ((upstream.ok && isFile) || upstream.status === 416) break;
+      await upstream.body?.cancel();
+      convertCache.delete(`${id}:mp3`); // link kedaluwarsa, minta yang baru
+      upstream = null;
+    }
+    if (!upstream) return fail(res, 502, "File audio tidak bisa diambil");
+
+    res.status(upstream.status);
+    res.set({
+      "Content-Type": "audio/mpeg",
+      "Content-Disposition": `inline; filename="${id}.mp3"`,
+      "Accept-Ranges": "bytes",
+    });
+    for (const name of ["content-length", "content-range"]) {
+      const value = upstream.headers.get(name);
+      if (value) res.set(name, value);
+    }
+    if (!upstream.body) return res.end();
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch (error) {
+    if (res.headersSent || abort.signal.aborted) return res.destroy();
+    console.error(error);
+    fail(res, 502, "Gagal memutar audio");
   }
 });
 
