@@ -45,7 +45,7 @@ function getClient() {
     location: "ID",
     retrieve_player: false,          // tidak perlu untuk pencarian
     generate_session_locally: true,
-    retrieve_innertube_config: false, // hemat 1 request lagi  // hemat 1 request saat cold start
+    retrieve_innertube_config: false, // hemat 1 request saat cold start
   }).catch((error) => {
     client = undefined;
     throw error;
@@ -268,6 +268,174 @@ async function search({ q, c = null, o = 0, p = 1 }) {
   };
 }
 
+// ===== Lirik sinkron dari LRCLIB (https://lrclib.net) =====
+const LRCLIB = "https://lrclib.net/api/search";
+const MIN_SIMILARITY = 0.8;
+const WAIT_MS = 5000;      // batas tunggu per halaman pencarian
+
+const NOISE = /\b(official|video|audio|lyrics?|lirik|music|mv|m\/v|visuali[sz]er|hd|4k|remaster(ed)?|color coded|terjemahan)\b/i;
+
+function cleanTitle(title = "") {
+  return title
+    .replace(/[([{【「『][^)\]}】」』]*[)\]}】」』]/g, (part) =>
+      NOISE.test(part) || /\b(feat|ft)\b/i.test(part) ? " " : part)
+    .replace(/\b(official\s+)?(music|lyrics?|lirik)\s+(video|audio)\b/gi, " ")
+    .replace(/\bofficial(\s+(video|audio|mv))?\b|\b(lyrics|lirik)\b/gi, " ")
+    .replace(/\b(feat|ft)\.?\s[^-|(\[]*/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const norm = (s = "") =>
+  s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").normalize("NFC")
+    .toLowerCase().replace(/['’]/g, "").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+
+const squash = (s) => norm(s).replace(/ /g, "");
+
+// Kemiripan teks 0..1 (bigram Dice)
+function similarity(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const grams = (s) => Array.from({ length: s.length - 1 }, (_, i) => s.slice(i, i + 2));
+  const x = grams(a);
+  const y = grams(b);
+  const total = x.length + y.length;
+  let same = 0;
+  for (const g of x) {
+    const i = y.indexOf(g);
+    if (i >= 0) { same++; y.splice(i, 1); }
+  }
+  return total ? (2 * same) / total : 0;
+}
+
+// Pecah "Artis - Judul | Album" menjadi beberapa bagian
+const splitTitle = (title) =>
+  title.split(/\s+[-–—~:]\s+|\s*[|｜]\s*/).map((p) => p.trim()).filter(Boolean);
+
+const channelName = (video) =>
+  (video.channel?.name ?? "").replace(/\s*-\s*Topic$|VEVO$|\bOfficial\b/gi, "").trim();
+
+// batas jeda lirik terakhir -> akhir video, kalau durasi metadata tidak cocok
+const MAX_OUTRO = 45;
+
+// Baca timestamp LRC: waktu lirik terakhir, dan durasi yang tertulis di LRC
+// (tag [length:] atau baris kosong penutup), kalau ada
+function readSync(lrc) {
+  const lines = [...lrc.matchAll(/^((?:\[\d+:\d+(?:[.:]\d+)?\])+)(.*)$/gm)]
+    .flatMap(([, tags, words]) => [...tags.matchAll(/\[(\d+):(\d+(?:\.\d+)?)/g)]
+      .map((t) => ({ time: Number(t[1]) * 60 + Number(t[2]), words: words.trim() })))
+    .sort((a, b) => a.time - b.time);
+  const sung = lines.filter((l) => l.words).at(-1);
+  const tag = lrc.match(/\[length:\s*(\d+):(\d+(?:\.\d+)?)\s*\]/i);
+  const end = lines.at(-1);
+  return {
+    last: sung?.time ?? null,
+    declared: tag ? Number(tag[1]) * 60 + Number(tag[2])
+      : end && !end.words ? end.time : null,
+  };
+}
+
+function pickLyrics(video, items) {
+  const title = cleanTitle(video.title);
+  const parts = [title, ...splitTitle(title)].map((p) =>
+    norm(p.replace(/["“”]|\([^)]*\)|\[[^\]]*\]/g, " ")));
+  const haystack = squash(`${video.title} ${video.channel?.name ?? ""}`);
+
+  let best = null;
+  for (const item of items) {
+    if (!item.syncedLyrics) continue;
+    // lirik yang melewati akhir video pasti bukan versi ini
+    const { last, declared } = readSync(item.syncedLyrics);
+    if (last === null || last > video.duration) continue;
+    const exactSync = declared !== null && Math.round(declared) === video.duration;
+    const exact = exactSync || Math.round(item.duration) === video.duration;
+
+    const track = norm(cleanTitle(item.trackName).replace(/\([^)]*\)|\[[^\]]*\]/g, " "));
+    if (!track) continue;
+    const artistOk = (item.artistName ?? "")
+      .split(/,|&|;|\bfeat\.?\b|\bft\.?\b/i)
+      .map(squash)
+      .some((a) => a.length >= 3 && haystack.includes(a));
+    let score = Math.max(...parts.map((p) => similarity(p, track)));
+    if (artistOk && ` ${norm(title)} `.includes(` ${track} `)) score = Math.max(score, 0.9);
+
+    // judul satu kata terlalu umum, jadi artisnya juga harus cocok
+    if (score < MIN_SIMILARITY || (!artistOk && !track.includes(" "))) continue;
+
+    // metadata beda: percaya timestamp, tapi judul dan artis harus kuat
+    if (!exact && !(artistOk && score >= 0.9 && video.duration - last <= MAX_OUTRO)) continue;
+
+    const rank = score + (artistOk ? 0.5 : 0) + (exact ? 1 : 0) + (last / video.duration) * 0.01;
+    if (!best || rank > best.rank) best = { rank, item, score, durationMatch: exact ? "exact" : "sync" };
+  }
+  if (!best) return null;
+
+  const { item, score, durationMatch } = best;
+  return {
+    id: item.id,
+    trackName: item.trackName,
+    artistName: item.artistName,
+    albumName: item.albumName,
+    duration: item.duration,
+    similarity: Number(score.toFixed(2)),
+    durationMatch,
+    syncedLyrics: item.syncedLyrics,
+  };
+}
+
+async function searchLyrics(q) {
+  const response = await fetch(`${LRCLIB}?${new URLSearchParams({ q })}`, {
+    signal: AbortSignal.timeout(8000),
+    headers: { "User-Agent": "yt-search-api/1.0" },
+  });
+  if (!response.ok) throw new Error(`LRCLIB HTTP ${response.status}`);
+  return response.json();
+}
+
+async function findLyrics(video) {
+  const parts = splitTitle(cleanTitle(video.title));
+  const full = parts.slice(0, 2).join(" ");
+  const queries = parts.length > 1
+    ? [full, parts[1], parts[0]]
+    : [`${full} ${channelName(video)}`, full];
+
+  // jalankan semua pencarian, gabungkan hasilnya, lalu ambil 1 yang paling mirip
+  const unique = [...new Set(queries.map((s) => norm(s)).filter(Boolean))];
+  const responses = await Promise.allSettled(unique.map(searchLyrics));
+  const items = responses.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+  const found = pickLyrics(video, items);
+  // kalau ada yang gagal dan belum ketemu, jangan simpan sebagai "tidak ada"
+  const failed = responses.find((r) => r.status === "rejected");
+  if (!found && failed) throw failed.reason;
+  return found;
+}
+
+const lyricsCache = createCache({ ttl: 24 * 3600 * 1000, max: 1000 });
+
+// Tambahkan field "lyrics" ke tiap video.
+// complete = false kalau ada yang gagal atau belum selesai.
+async function attachLyrics(videos) {
+  let complete = true;
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(resolve, WAIT_MS, undefined);
+  });
+
+  const results = await Promise.all(videos.map(async (video) => {
+    if (!video.duration) return { ...video, lyrics: null };
+    const job = lyricsCache(video.id, () => findLyrics(video))
+      .then((r) => r.data)
+      .catch(() => undefined);
+    waitUntil(job); // yang lambat tetap selesai dan masuk cache
+    const lyrics = await Promise.race([job, deadline]);
+    if (lyrics === undefined) complete = false;
+    return { ...video, lyrics: lyrics ?? null };
+  }));
+
+  clearTimeout(timer);
+  return { results, complete };
+}
+
 // ===== Converter =====
 const UPSTREAM = "https://ht.flvto.online/converter";
 const TTL_SECONDS = Number(process.env.CACHE_TTL_SECONDS || 1800);
@@ -350,9 +518,11 @@ app.get("/", (req, res) => {
 async function sendSearch(res, state) {
   try {
     const { source, ...data } = await search(state);
-    if (data.total) cdnCache(res, 600, 3600); // hasil lama tampil dulu, diperbarui di belakang
+    const { results, complete } = await attachLyrics(data.results);
+    // jangan simpan di CDN kalau liriknya belum lengkap
+    if (data.total && complete) cdnCache(res, 600, 3600); // hasil lama tampil dulu, diperbarui di belakang
     res.set("X-Cache", source);
-    res.json({ success: true, ...data });
+    res.json({ success: true, ...data, results });
   } catch (error) {
     console.error(error);
     fail(res, 502, "Pencarian YouTube gagal");
@@ -460,7 +630,7 @@ app.get("/api/download", async (req, res) => {
   const id = getVideoId(req.query.id || req.query.url);
   const type = String(req.query.type || "mp3").toLowerCase();
   if (!id) return fail(res, 400, "Parameter id/url tidak valid");
-  if (!["mp3", "mp4"].includes(type)) return fail(res, 400, "type harus mp3 atau mp4");
+  if (!["mp3"].includes(type)) return fail(res, 400, "type harus mp3");
 
   try {
     const { data } = await convert(id, type);
