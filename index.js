@@ -1,4 +1,5 @@
 import { waitUntil } from "@vercel/functions";
+import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import express from "express";
@@ -83,6 +84,10 @@ function toViews(value) {
   return Math.round(number);
 }
 
+// Sampul YouTube Music bisa diperbesar lewat parameter ukuran di URL
+const toHD = (url, size = 1200) =>
+  url?.replace(/=w\d+-h\d+/, `=w${size}-h${size}`) ?? null;
+
 // Susun info lagu dari musicResponsiveListItemRenderer
 function toSong(item) {
   const id = item.playlistItemData?.videoId;
@@ -136,7 +141,7 @@ function toSong(item) {
       (b) => b.musicInlineBadgeRenderer?.icon?.iconType === "MUSIC_EXPLICIT_BADGE",
     ),
     channel: { id: artists[0]?.id ?? null, name: artist },
-    thumbnail: thumbnails.at(-1)?.url ?? null,
+    thumbnail: toHD(thumbnails.at(-1)?.url),
     thumbnails,
   };
 }
@@ -172,6 +177,101 @@ async function fetchBatch(query, continuation) {
   return extract(response.data);
 }
 
+// ===== Album & artis =====
+const PER_PAGE = { artists: 2, albums: 3 };
+
+// Penanda pendek berdasarkan nama, supaya artis/album yang sama tidak muncul lagi
+const keyOf = (c) =>
+  createHash("sha1")
+    .update(`${c.type}:${c.name ?? c.title}:${c.artist ?? ""}`.toLowerCase())
+    .digest("base64url")
+    .slice(0, 8);
+const FILTERS = {
+  albums: "EgWKAQIYAWoMEA4QChADEAQQCRAF",
+  artists: "EgWKAQIgAWoMEA4QChADEAQQCRAF",
+};
+const extraCache = createCache({ ttl: 10 * 60 * 1000, max: 200 });
+
+function toCard(item, kind) {
+  const id = item.navigationEndpoint?.browseEndpoint?.browseId;
+  const [head = [], meta = []] = (item.flexColumns ?? []).map(
+    (c) => c.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [],
+  );
+  const name = head.map((r) => r.text).join("");
+  if (!id || !name) return null;
+
+  const thumbnail = toHD(
+    item.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails?.at(-1)?.url,
+  );
+  const url = `https://music.youtube.com/browse/${id}`;
+  const parts = meta.map((r) => r.text).join("").split(" • ");
+
+  if (kind === "artists") {
+    return { id, type: "artist", name, info: parts.slice(1).join(" • ") || null, url, thumbnail };
+  }
+  const year = /^(19|20)\d\d$/.test(parts.at(-1)) ? Number(parts.pop()) : null;
+  return {
+    id,
+    type: "album",
+    title: name,
+    albumType: parts[0] || null, // Album / Single / EP
+    artist: parts.slice(1).join(", ") || null,
+    year,
+    url,
+    thumbnail,
+  };
+}
+
+async function fetchCards(q, kind) {
+  const yt = await getClient();
+  const cards = new Map();
+  let body = { query: q, params: FILTERS[kind] };
+
+  // maks. 3 batch supaya halaman berikutnya masih punya stok
+  for (let i = 0; i < 3 && body; i++) {
+    const response = await yt.actions.execute("/search", {
+      ...body, client: "YTMUSIC", parse: false,
+    });
+    let next = null;
+    (function walk(node) {
+      if (!node || typeof node !== "object") return;
+      if (node.musicResponsiveListItemRenderer) {
+        const card = toCard(node.musicResponsiveListItemRenderer, kind);
+        if (card && !cards.has(keyOf(card))) cards.set(keyOf(card), card);
+        return;
+      }
+      const token =
+        node.nextContinuationData?.continuation ??
+        node.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+      if (token) next = token;
+      Object.values(node).forEach(walk);
+    })(response.data);
+    body = next ? { continuation: next } : null;
+  }
+  return [...cards.values()];
+}
+
+// Kalau album/artis gagal, lagu tetap ditampilkan
+async function searchExtras(q) {
+  let failed = false;
+  const load = async (kind) => {
+    try {
+      const { data } = await extraCache(
+        `${kind}:${q.toLowerCase()}`,
+        () => fetchCards(q, kind),
+        (d) => d.length > 0,
+      );
+      return data;
+    } catch (error) {
+      console.error(error);
+      failed = true;
+      return [];
+    }
+  };
+  const [artists, albums] = await Promise.all([load("artists"), load("albums")]);
+  return { data: { artists, albums }, failed };
+}
+
 // Token halaman berisi posisi pencarian, jadi tidak disimpan di server
 const createToken = (state) =>
   Buffer.from(JSON.stringify(state)).toString("base64url");
@@ -183,7 +283,9 @@ function readToken(token) {
       typeof s.q === "string" && s.q.length <= 200 &&
       (s.c === null || typeof s.c === "string") &&
       Number.isInteger(s.o) && s.o >= 0 &&
-      Number.isInteger(s.p) && s.p >= 1;
+      Number.isInteger(s.p) && s.p >= 1 &&
+      (s.x === undefined ||
+        (Array.isArray(s.x) && s.x.length <= 400 && s.x.every((k) => typeof k === "string")));
     return valid ? s : null;
   } catch {
     return null;
@@ -203,10 +305,10 @@ async function prefetch(q, { c, o }) {
   if (data.videos.length - o < PAGE_SIZE && data.next) await loadBatch(q, data.next);
 }
 
-async function search({ q, c = null, o = 0, p = 1 }) {
+async function search({ q, c = null, o = 0, p = 1, d = false }) {
   const results = new Map();
   let source = "HIT";
-  let state = { q, c, o };
+  let state = d ? null : { q, c, o }; // d = lagu sudah habis
 
   // Sambung ke batch berikutnya sampai genap 10 atau hasil habis
   // (maks. 5 batch per halaman sebagai pengaman)
@@ -232,7 +334,7 @@ async function search({ q, c = null, o = 0, p = 1 }) {
     query: q,
     page: p,
     total: results.size,
-    nextPageToken: state && results.size ? createToken({ ...state, p: p + 1 }) : null,
+    next: state && results.size ? state : null,
     results: [...results.values()],
   };
 }
@@ -240,7 +342,6 @@ async function search({ q, c = null, o = 0, p = 1 }) {
 // ===== Lirik sinkron dari LRCLIB (https://lrclib.net) =====
 const LRCLIB = "https://lrclib.net/api/search";
 const MIN_SIMILARITY = 0.8;
-const WAIT_MS = 5000;      // batas tunggu per halaman pencarian
 
 const NOISE = /\b(official|video|audio|lyrics?|lirik|music|mv|m\/v|visuali[sz]er|hd|4k|remaster(ed)?|color coded|terjemahan)\b/i;
 
@@ -375,31 +476,64 @@ async function findLyrics(video) {
   return found;
 }
 
-const lyricsCache = createCache({ ttl: 24 * 3600 * 1000, max: 1000 });
+// ===== Terjemahan lirik (endpoint gratis Google Translate, tidak resmi) =====
+const DEFAULT_LANG = process.env.LYRICS_LANG || "id";
+const translationCache = createCache({ ttl: 24 * 3600 * 1000, max: 1000 });
 
-// Tambahkan field "lyrics" ke tiap video.
-// complete = false kalau ada yang gagal atau belum selesai.
-async function attachLyrics(videos) {
-  let complete = true;
-  let timer;
-  const deadline = new Promise((resolve) => {
-    timer = setTimeout(resolve, WAIT_MS, undefined);
+async function googleTranslate(input, target) {
+  const response = await fetch("https://translate.googleapis.com/translate_a/single", {
+    method: "POST",
+    signal: AbortSignal.timeout(8000),
+    body: new URLSearchParams({ client: "gtx", sl: "auto", tl: target, dt: "t", q: input }),
   });
-
-  const results = await Promise.all(videos.map(async (video) => {
-    if (!video.duration) return { ...video, lyrics: null };
-    const job = lyricsCache(video.id, () => findLyrics(video))
-      .then((r) => r.data)
-      .catch(() => undefined);
-    waitUntil(job); // yang lambat tetap selesai dan masuk cache
-    const lyrics = await Promise.race([job, deadline]);
-    if (lyrics === undefined) complete = false;
-    return { ...video, lyrics: lyrics ?? null };
-  }));
-
-  clearTimeout(timer);
-  return { results, complete };
+  if (!response.ok) throw new Error(`Translate HTTP ${response.status}`);
+  const data = await response.json();
+  return { text: data[0].map((part) => part[0]).join(""), lang: data[2] };
 }
+
+// Terjemahkan teksnya saja, timestamp dipasang lagi seperti aslinya
+async function translateLrc(lrc, target) {
+  const lines = lrc.split(/\r?\n/).map((line) => {
+    const match = line.match(/^((?:\[\d+:\d+(?:[.:]\d+)?\])+)(\s*)(.*)$/);
+    return match ? { tags: match[1] + match[2], words: match[3] } : { tags: line, words: "" };
+  });
+  const words = lines.map((l) => l.words).filter((w) => w.trim());
+  if (!words.length) return { language: null, translatedLyrics: null };
+
+  // kirim per potongan supaya tidak terlalu panjang
+  const chunks = [[]];
+  let size = 0;
+  for (const word of words) {
+    if (size + word.length > 3000 && chunks.at(-1).length) {
+      chunks.push([]);
+      size = 0;
+    }
+    chunks.at(-1).push(word);
+    size += word.length + 1;
+  }
+
+  const translated = [];
+  let language = null;
+  for (const chunk of chunks) {
+    const result = await googleTranslate(chunk.join("\n"), target);
+    const output = result.text.split("\n");
+    if (output.length !== chunk.length) throw new Error("Jumlah baris terjemahan tidak sama");
+    translated.push(...output);
+    language ??= result.lang;
+  }
+  // sudah dalam bahasa tujuan, tidak perlu diterjemahkan
+  if (language === target) return { language, translatedLyrics: null };
+
+  let i = 0;
+  return {
+    language,
+    translatedLyrics: lines
+      .map((l) => l.tags + (l.words.trim() ? translated[i++].trim() : l.words))
+      .join("\n"),
+  };
+}
+
+const lyricsCache = createCache({ ttl: 24 * 3600 * 1000, max: 1000 });
 
 // ===== Converter =====
 const UPSTREAM = "https://ht.flvto.online/converter";
@@ -473,6 +607,7 @@ app.get("/", (req, res) => {
     endpoints: [
       "/api/search?q=<kata kunci>",
       "/api/search/next?token=<nextPageToken>",
+      "/api/lyrics?title=<judul>&artist=<artis>&duration=<detik>&lang=id",
       "/api/convert?url=<link atau id YouTube>&type=mp3",
       "/api/mp3?id=<id video>",
       "/api/download?id=<id video>&type=mp3",
@@ -480,14 +615,47 @@ app.get("/", (req, res) => {
   });
 });
 
+// Selipkan artis & album di posisi acak di antara lagu
+function mix(songs, extras) {
+  const mixed = [...songs];
+  for (const item of extras) {
+    mixed.splice(Math.floor(Math.random() * (mixed.length + 1)), 0, item);
+  }
+  return mixed;
+}
+
 async function sendSearch(res, state) {
   try {
-    const { source, ...data } = await search(state);
-    const { results, complete } = await attachLyrics(data.results);
-    // jangan simpan di CDN kalau liriknya belum lengkap
-    if (data.total && complete) cdnCache(res, 600, 3600); // hasil lama tampil dulu, diperbarui di belakang
+    const [{ source, next, ...data }, extra] = await Promise.all([
+      search(state),
+      searchExtras(state.q),
+    ]);
+    const { results } = data;
+
+    // ambil artis/album yang belum pernah tampil
+    const seen = new Set(state.x ?? []);
+    const picked = [];
+    let remaining = false;
+    for (const [kind, limit] of Object.entries(PER_PAGE)) {
+      const fresh = extra.data[kind].filter((c) => !seen.has(keyOf(c)));
+      for (const card of fresh.slice(0, limit)) {
+        seen.add(keyOf(card));
+        picked.push(card);
+      }
+      if (fresh.length > limit) remaining = true;
+    }
+
+    // lanjut selama masih ada lagu, artis, atau album
+    const following = next ?? (remaining ? { q: state.q, c: null, o: 0 } : null);
+    const nextPageToken = following && seen.size <= 400
+      ? createToken({ ...following, d: !next, p: data.page + 1, x: [...seen] })
+      : null;
+
+    const mixed = mix(results, picked);
+    // jangan simpan di CDN kalau datanya belum lengkap
+    if (mixed.length && !extra.failed) cdnCache(res, 600, 3600);
     res.set("X-Cache", source);
-    res.json({ success: true, ...data, results });
+    res.json({ success: true, ...data, total: mixed.length, nextPageToken, results: mixed });
   } catch (error) {
     console.error(error);
     fail(res, 502, "Pencarian YouTube gagal");
@@ -604,6 +772,50 @@ app.get("/api/download", async (req, res) => {
   } catch (error) {
     console.error(error);
     fail(res, 502, "Gagal mengambil link unduhan");
+  }
+});
+
+// Lirik sinkron + terjemahan. title, artist, duration diambil dari hasil pencarian
+app.get("/api/lyrics", async (req, res) => {
+  const title = String(req.query.title || "").trim();
+  const artist = String(req.query.artist || "").trim();
+  const duration = Number(req.query.duration);
+  const lang = String(req.query.lang || DEFAULT_LANG);
+  if (!title || title.length > 200) return fail(res, 400, "Parameter title tidak valid");
+  if (!artist || artist.length > 200) return fail(res, 400, "Parameter artist tidak valid");
+  if (!Number.isInteger(duration) || duration <= 0) return fail(res, 400, "Parameter duration tidak valid");
+  if (!/^[a-z]{2,3}(-[A-Z]{2})?$/.test(lang)) return fail(res, 400, "Parameter lang tidak valid");
+
+  try {
+    const video = {
+      title,
+      duration,
+      artists: [{ name: artist.split(",")[0].trim() }],
+      channel: { name: artist },
+    };
+    const key = JSON.stringify([title, artist, duration]).toLowerCase();
+    const { data: lyrics, source } = await lyricsCache(key, () => findLyrics(video));
+    if (!lyrics) return fail(res, 404, "Lirik tidak ditemukan");
+
+    // kalau terjemahan gagal, lirik asli tetap dikirim
+    let translation = { language: null, translatedLyrics: null };
+    let translated = true;
+    try {
+      ({ data: translation } = await translationCache(
+        `${lang}:${lyrics.id}`,
+        () => translateLrc(lyrics.syncedLyrics, lang),
+      ));
+    } catch (error) {
+      console.error(error);
+      translated = false;
+    }
+
+    if (translated) cdnCache(res, 86400);
+    res.set("X-Cache", source);
+    res.json({ success: true, ...lyrics, target: lang, ...translation });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil lirik");
   }
 });
 
