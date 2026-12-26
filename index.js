@@ -639,6 +639,7 @@ app.get("/", (req, res) => {
       "/api/lyrics?title=<judul>&artist=<artis>&duration=<detik>&lang=id",
       "/api/languages?hl=id",
       "/api/trending?country=ID",
+      "/api/trending/countries",
       "/api/picks?country=ID",
       "/api/album?id=<id album>",
       "/api/recommendations?id=<id video, opsional>",
@@ -1131,6 +1132,54 @@ async function fetchCharts(country) {
     playlists: list,
   };
 }
+
+// Daftar negara diambil dari menu pilihan negara di halaman chart
+const countryCache = createCache({ ttl: 24 * 3600 * 1000, max: 2 });
+
+async function fetchCountries() {
+  const yt = await getClient();
+  const response = await yt.actions.execute("/browse", {
+    browseId: "FEmusic_charts", client: "YTMUSIC", parse: false,
+  });
+
+  // kode negara disimpan terpisah dari namanya, dihubungkan lewat entity key
+  const codes = new Map(
+    (response.data?.frameworkUpdates?.entityBatchUpdate?.mutations ?? []).map((m) => [
+      m.entityKey,
+      m.payload?.musicFormBooleanChoice?.opaqueToken,
+    ]),
+  );
+
+  const countries = new Map();
+  (function walk(node) {
+    if (!node || typeof node !== "object") return;
+    const item = node.musicMultiSelectMenuItemRenderer;
+    if (item) {
+      const code = codes.get(item.formItemEntityKey);
+      if (/^[A-Z]{2}$/.test(code ?? "")) {
+        countries.set(code, { code, name: joinRuns(item.title?.runs) });
+      }
+      return;
+    }
+    Object.values(node).forEach(walk);
+  })(response.data);
+  return [...countries.values()];
+}
+
+app.get("/api/trending/countries", async (req, res) => {
+  try {
+    const { data, source } = await countryCache(
+      "all", fetchCountries, (d) => d.length > 0,
+    );
+    if (!data.length) return fail(res, 502, "Daftar negara tidak terbaca");
+    cdnCache(res, 86400);
+    res.set("X-Cache", source);
+    res.json({ success: true, total: data.length, countries: data });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil daftar negara");
+  }
+});
 
 app.get("/api/trending", async (req, res) => {
   const country = String(req.query.country || "ID").toUpperCase();
