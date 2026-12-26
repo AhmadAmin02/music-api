@@ -33,9 +33,9 @@ function createCache({ ttl, max = 500 }) {
   return cached;
 }
 
-// ===== Pencarian =====
+// ===== Pencarian lagu (YouTube Music) =====
 const PAGE_SIZE = 10;
-const VIDEOS_ONLY = "EgIQAQ=="; // filter YouTube: hanya video
+const SONGS_ONLY = "EgWKAQIIAWoMEA4QChADEAQQCRAF"; // filter YouTube Music: hanya lagu
 const searchCache = createCache({ ttl: 10 * 60 * 1000, max: 200 });
 
 let client;
@@ -71,123 +71,90 @@ const clock = (seconds) => {
   return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
 };
 
-// "1.234.567 x ditonton" -> 1234567
+// "1,2 jt x diputar" -> 1200000 (perkiraan, YouTube Music hanya kirim angka singkat)
+const MULTIPLIER = { rb: 1e3, k: 1e3, jt: 1e6, m: 1e9, b: 1e9 }; // lang "id": M = miliar
 function toViews(value) {
-  const digits = value?.match(/\d[\d.,]*/)?.[0].replace(/\D/g, "");
-  return digits ? Number(digits) : null;
+  const match = value?.match(/^([\d.,]+)\s*(rb|jt|k|m|b)?(?![a-z])/i);
+  if (!match) return null;
+  const [, digits, unit] = match;
+  const number = unit
+    ? Number(digits.replace(",", ".")) * MULTIPLIER[unit.toLowerCase()]
+    : Number(digits.replace(/\D/g, ""));
+  return Math.round(number);
 }
 
-const UNITS = {
-  detik: "second", second: "second", menit: "minute", minute: "minute",
-  jam: "hour", hour: "hour", hari: "day", day: "day", minggu: "week", week: "week",
-  bulan: "month", month: "month", tahun: "year", year: "year",
-};
-const SECONDS = { second: 1, minute: 60, hour: 3600, day: 86400, week: 604800 };
-
-// d/m/yyyy zona WIB
-function formatDate(date) {
-  const wib = new Date(date.getTime() + 7 * 3600 * 1000);
-  return `${wib.getUTCDate()}/${wib.getUTCMonth() + 1}/${wib.getUTCFullYear()}`;
-}
-
-// "2 tahun yang lalu" -> perkiraan timestamp (ms) dan tanggal WIB
-function toPublished(value) {
-  const match = value?.toLowerCase().match(
-    /(\d+)\s*(detik|menit|jam|hari|minggu|bulan|tahun|second|minute|hour|day|week|month|year)/,
+// Susun info lagu dari musicResponsiveListItemRenderer
+function toSong(item) {
+  const id = item.playlistItemData?.videoId;
+  const columns = (item.flexColumns ?? []).map(
+    (c) => c.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [],
   );
-  if (!match) return { publishedTimestamp: null, publishedDate: null };
+  const title = columns[0]?.map((r) => r.text).join("");
+  const meta = columns[1] ?? [];
+  const duration = meta.map((r) => toSeconds(r.text)).find((d) => d !== null) ?? null;
 
-  const amount = Number(match[1]);
-  const unit = UNITS[match[2]];
-  const date = new Date();
-  if (unit === "month") date.setUTCMonth(date.getUTCMonth() - amount);
-  else if (unit === "year") date.setUTCFullYear(date.getUTCFullYear() - amount);
-  else date.setTime(date.getTime() - amount * SECONDS[unit] * 1000);
+  // tolak yang bukan lagu (video klip, unggahan biasa, live)
+  const kind =
+    item.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
+      ?.playNavigationEndpoint?.watchEndpoint?.watchEndpointMusicSupportedConfigs
+      ?.watchEndpointMusicConfig?.musicVideoType;
+  if (!id || !title || !duration || (kind && kind !== "MUSIC_VIDEO_TYPE_ATV")) return null;
 
-  return { publishedTimestamp: date.getTime(), publishedDate: formatDate(date) };
-}
+  const pageType = (r) =>
+    r.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs
+      ?.browseEndpointContextMusicConfig?.pageType;
+  const link = (r) => ({
+    id: r.navigationEndpoint?.browseEndpoint?.browseId ?? null,
+    name: r.text,
+  });
 
-// Susun semua informasi yang tersedia di videoRenderer
-function toVideo(v) {
-  const badges = (v.badges ?? []).map((b) => b.metadataBadgeRenderer).filter(Boolean);
-  const ownerBadges = (v.ownerBadges ?? []).map((b) => b.metadataBadgeRenderer?.style);
-  const overlays = (v.thumbnailOverlays ?? []).map(
-    (o) => o.thumbnailOverlayTimeStatusRenderer?.style,
-  );
-  const published = text(v.publishedTimeText);
-  const viewText = text(v.viewCountText);
+  let artists = meta.filter((r) => pageType(r) === "MUSIC_PAGE_TYPE_ARTIST").map(link);
+  if (!artists.length && meta[0]) artists = [{ id: null, name: meta[0].text }];
+  const album = meta.find((r) => pageType(r) === "MUSIC_PAGE_TYPE_ALBUM");
+  const thumbnails = item.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails ?? [];
+  const artist = artists.map((a) => a.name).join(", ");
 
-  const isLive =
-    badges.some((b) => b.style === "BADGE_STYLE_TYPE_LIVE_NOW") || overlays.includes("LIVE");
-  const isUpcoming = Boolean(v.upcomingEventData);
-  const isStreamed = /^(streaming|di-?streaming|disiarkan|streamed)/i.test(published ?? "");
-  const isShort =
-    overlays.includes("SHORTS") || Boolean(v.navigationEndpoint?.reelWatchEndpoint);
-
-  const start = Number(v.upcomingEventData?.startTime) * 1000 || null;
-  const duration = isLive || isUpcoming ? null : toSeconds(text(v.lengthText));
-
-  const owner = v.ownerText?.runs?.[0]?.navigationEndpoint?.browseEndpoint;
-  const avatar =
-    v.channelThumbnailSupportedRenderers?.channelThumbnailWithLinkRenderer?.thumbnail
-      ?.thumbnails;
-  const snippet =
-    v.detailedMetadataSnippets?.[0]?.snippetText ?? v.descriptionSnippet;
+  const viewsShort =
+    [...(columns[2] ?? []), ...meta]
+      .map((r) => r.text)
+      .find((t) => /(diputar|pemutaran|ditonton|plays|views)$/i.test(t)) ??
+    (columns[2]?.map((r) => r.text).join("") || null);
 
   return {
-    id: v.videoId,
-    type: isLive ? "live" : isUpcoming ? "upcoming" : isStreamed ? "streamed"
-      : isShort ? "short" : "video",
-    title: text(v.title),
-    description: text(snippet),
-    url: `https://www.youtube.com/watch?v=${v.videoId}`,
-    isLive,
-    isUpcoming,
-    isStreamed,
-    isShort,
+    id,
+    type: "song",
+    title,
+    artist,
+    artists,
+    album: album ? link(album) : null,
+    url: `https://music.youtube.com/watch?v=${id}`,
     duration,
     durationText: clock(duration),
-    views: isLive || isUpcoming ? null : toViews(viewText),
-    viewsShort: text(v.shortViewCountText),
-    watching: isLive ? toViews(viewText) : null,
-    waiting: isUpcoming ? toViews(viewText) : null,
-    scheduledTimestamp: start,
-    scheduledDate: start ? formatDate(new Date(start)) : null,
-    published,
-    ...toPublished(published),
-    badges: badges.map((b) => b.label).filter(Boolean),
-    channel: {
-      id: owner?.browseId ?? null,
-      name: text(v.ownerText),
-      url: owner?.canonicalBaseUrl
-        ? `https://www.youtube.com${owner.canonicalBaseUrl}`
-        : null,
-      avatar: avatar?.at(-1)?.url ?? null,
-      verified: ownerBadges.some((style) => style?.includes("VERIFIED")),
-      isArtist: ownerBadges.includes("BADGE_STYLE_TYPE_VERIFIED_ARTIST"),
-    },
-    thumbnail: v.thumbnail?.thumbnails?.at(-1)?.url ?? null,
-    thumbnailMax: `https://i.ytimg.com/vi_webp/${v.videoId}/maxresdefault.webp`,
-    thumbnails: v.thumbnail?.thumbnails ?? [],
-    preview:
-      v.richThumbnail?.movingThumbnailRenderer?.movingThumbnailDetails?.thumbnails?.[0]
-        ?.url ?? null,
+    views: toViews(viewsShort),
+    viewsShort,
+    explicit: (item.badges ?? []).some(
+      (b) => b.musicInlineBadgeRenderer?.icon?.iconType === "MUSIC_EXPLICIT_BADGE",
+    ),
+    channel: { id: artists[0]?.id ?? null, name: artist },
+    thumbnail: thumbnails.at(-1)?.url ?? null,
+    thumbnails,
   };
 }
 
-// Ambil video dan token lanjutan langsung dari JSON mentah
+// Ambil lagu dan token lanjutan langsung dari JSON mentah
 function extract(raw) {
   const videos = new Map();
   let next = null;
 
   (function walk(node) {
     if (!node || typeof node !== "object") return;
-    const v = node.videoRenderer;
-    if (v?.videoId) {
-      videos.set(v.videoId, toVideo(v));
+    if (node.musicResponsiveListItemRenderer) {
+      const song = toSong(node.musicResponsiveListItemRenderer);
+      if (song) videos.set(song.id, song);
       return;
     }
     const token =
+      node.nextContinuationData?.continuation ??
       node.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
     if (token) next = token;
     Object.values(node).forEach(walk);
@@ -198,8 +165,10 @@ function extract(raw) {
 
 async function fetchBatch(query, continuation) {
   const yt = await getClient();
-  const body = continuation ? { continuation } : { query, params: VIDEOS_ONLY };
-  const response = await yt.actions.execute("/search", { ...body, parse: false });
+  const body = continuation ? { continuation } : { query, params: SONGS_ONLY };
+  const response = await yt.actions.execute("/search", {
+    ...body, client: "YTMUSIC", parse: false,
+  });
   return extract(response.data);
 }
 
@@ -312,9 +281,6 @@ function similarity(a, b) {
 const splitTitle = (title) =>
   title.split(/\s+[-–—~:]\s+|\s*[|｜]\s*/).map((p) => p.trim()).filter(Boolean);
 
-const channelName = (video) =>
-  (video.channel?.name ?? "").replace(/\s*-\s*Topic$|VEVO$|\bOfficial\b/gi, "").trim();
-
 // batas jeda lirik terakhir -> akhir video, kalau durasi metadata tidak cocok
 const MAX_OUTRO = 45;
 
@@ -395,9 +361,8 @@ async function searchLyrics(q) {
 async function findLyrics(video) {
   const parts = splitTitle(cleanTitle(video.title));
   const full = parts.slice(0, 2).join(" ");
-  const queries = parts.length > 1
-    ? [full, parts[1], parts[0]]
-    : [`${full} ${channelName(video)}`, full];
+  const title = cleanTitle(video.title);
+  const queries = [`${title} ${video.artists?.[0]?.name ?? ""}`, title, full];
 
   // jalankan semua pencarian, gabungkan hasilnya, lalu ambil 1 yang paling mirip
   const unique = [...new Set(queries.map((s) => norm(s)).filter(Boolean))];
@@ -630,7 +595,7 @@ app.get("/api/download", async (req, res) => {
   const id = getVideoId(req.query.id || req.query.url);
   const type = String(req.query.type || "mp3").toLowerCase();
   if (!id) return fail(res, 400, "Parameter id/url tidak valid");
-  if (!["mp3"].includes(type)) return fail(res, 400, "type harus mp3");
+  if (!["mp3", "mp4"].includes(type)) return fail(res, 400, "type harus mp3 atau mp4");
 
   try {
     const { data } = await convert(id, type);
