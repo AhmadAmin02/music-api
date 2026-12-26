@@ -89,7 +89,7 @@ const toHD = (url, size = 1200) =>
   url?.replace(/=w\d+-h\d+/, `=w${size}-h${size}`) ?? null;
 
 // Susun info lagu dari musicResponsiveListItemRenderer
-function toSong(item) {
+function toSong(item, allowVideo = false) {
   const id = item.playlistItemData?.videoId;
   const columns = (item.flexColumns ?? []).map(
     (c) => c.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [],
@@ -103,7 +103,9 @@ function toSong(item) {
     item.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
       ?.playNavigationEndpoint?.watchEndpoint?.watchEndpointMusicSupportedConfigs
       ?.watchEndpointMusicConfig?.musicVideoType;
-  if (!id || !title || !duration || (kind && kind !== "MUSIC_VIDEO_TYPE_ATV")) return null;
+  // live tidak punya durasi, jadi ikut tertolak
+  if (!id || !title || !duration) return null;
+  if (!allowVideo && kind && kind !== "MUSIC_VIDEO_TYPE_ATV") return null;
 
   const pageType = (r) =>
     r.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs
@@ -178,21 +180,33 @@ async function fetchBatch(query, continuation) {
 }
 
 // ===== Album & artis =====
-const PER_PAGE = { artists: 2, albums: 3 };
+const PER_PAGE = { videos: 3, artists: 2, albums: 3, playlists: 2, channels: 1 };
 
 // Penanda pendek berdasarkan nama, supaya artis/album yang sama tidak muncul lagi
 const keyOf = (c) =>
   createHash("sha1")
-    .update(`${c.type}:${c.name ?? c.title}:${c.artist ?? ""}`.toLowerCase())
+    .update(`${c.type}:${c.name ?? c.title}:${c.artist ?? c.author ?? ""}`.toLowerCase())
     .digest("base64url")
     .slice(0, 8);
 const FILTERS = {
   albums: "EgWKAQIYAWoMEA4QChADEAQQCRAF",
   artists: "EgWKAQIgAWoMEA4QChADEAQQCRAF",
+  playlists: "EgeKAQQoAEABagwQDhAKEAMQBBAJEAU%3D", // playlist komunitas
+  videos: "EgWKAQIQAWoMEA4QChADEAQQCRAF",
+  channels: "EgWKAQJYAWoMEA4QChADEAQQCRAF", // profil/channel
 };
 const extraCache = createCache({ ttl: 10 * 60 * 1000, max: 200 });
 
 function toCard(item, kind) {
+  if (kind === "videos") {
+    const video = toSong(item, true);
+    return video && {
+      ...video,
+      type: "video",
+      url: `https://www.youtube.com/watch?v=${video.id}`,
+      thumbnail: `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`,
+    };
+  }
   const id = item.navigationEndpoint?.browseEndpoint?.browseId;
   const [head = [], meta = []] = (item.flexColumns ?? []).map(
     (c) => c.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [],
@@ -206,8 +220,21 @@ function toCard(item, kind) {
   const url = `https://music.youtube.com/browse/${id}`;
   const parts = meta.map((r) => r.text).join("").split(" • ");
 
-  if (kind === "artists") {
-    return { id, type: "artist", name, info: parts.slice(1).join(" • ") || null, url, thumbnail };
+  if (kind === "artists" || kind === "channels") {
+    return { id, type: kind === "artists" ? "artist" : "channel", name, info: parts.slice(1).join(" • ") || null, url, thumbnail };
+  }
+  if (kind === "playlists") {
+    const details = parts[0] === "Playlist" ? parts.slice(1) : parts;
+    const playlistId = id.replace(/^VL/, "");
+    return {
+      id: playlistId,
+      type: "playlist",
+      title: name,
+      author: details[0] || null,
+      info: details.slice(1).join(" • ") || null,
+      url: `https://music.youtube.com/playlist?list=${playlistId}`,
+      thumbnail,
+    };
   }
   const year = /^(19|20)\d\d$/.test(parts.at(-1)) ? Number(parts.pop()) : null;
   return {
@@ -268,8 +295,9 @@ async function searchExtras(q) {
       return [];
     }
   };
-  const [artists, albums] = await Promise.all([load("artists"), load("albums")]);
-  return { data: { artists, albums }, failed };
+  const kinds = Object.keys(FILTERS);
+  const lists = await Promise.all(kinds.map(load));
+  return { data: Object.fromEntries(kinds.map((kind, i) => [kind, lists[i]])), failed };
 }
 
 // Token halaman berisi posisi pencarian, jadi tidak disimpan di server
@@ -609,6 +637,7 @@ app.get("/", (req, res) => {
       "/api/search/next?token=<nextPageToken>",
       "/api/lyrics?title=<judul>&artist=<artis>&duration=<detik>&lang=id",
       "/api/languages?hl=id",
+      "/api/playlist?id=<id playlist>&token=<nextPageToken>",
       "/api/convert?url=<link atau id YouTube>&type=mp3",
       "/api/mp3?id=<id video>",
       "/api/download?id=<id video>&type=mp3",
@@ -847,6 +876,95 @@ app.get("/api/languages", async (req, res) => {
   } catch (error) {
     console.error(error);
     fail(res, 502, "Gagal mengambil daftar bahasa");
+  }
+});
+
+// ===== Isi playlist =====
+const playlistCache = createCache({ ttl: 10 * 60 * 1000, max: 200 });
+
+// Susunan kolom di playlist beda dengan pencarian, jadi disamakan dulu
+function toPlaylistSong(item) {
+  const [title, ...others] = item.flexColumns ?? [];
+  const runs = [
+    ...others.flatMap((c) => c.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? []),
+    ...(item.fixedColumns ?? []).flatMap(
+      (c) => c.musicResponsiveListItemFixedColumnRenderer?.text?.runs ?? [],
+    ),
+  ];
+  return toSong({
+    ...item,
+    flexColumns: [title, { musicResponsiveListItemFlexColumnRenderer: { text: { runs } } }]
+      .filter(Boolean),
+  });
+}
+
+function findToken(node) {
+  if (!node || typeof node !== "object") return null;
+  if (node.continuationCommand?.token) return node.continuationCommand.token;
+  for (const child of Object.values(node)) {
+    const token = findToken(child);
+    if (token) return token;
+  }
+  return null;
+}
+
+async function fetchPlaylist(id, continuation) {
+  const yt = await getClient();
+  const response = await yt.actions.execute("/browse", {
+    ...(continuation ? { continuation } : { browseId: `VL${id}` }),
+    client: "YTMUSIC",
+    parse: false,
+  });
+
+  const songs = [];
+  let next = null;
+  // inside = sedang di daftar lagu playlist (bukan bagian rekomendasi)
+  (function walk(node, inside) {
+    if (!node || typeof node !== "object") return;
+    if (node.musicResponsiveListItemRenderer) {
+      const song = inside && toPlaylistSong(node.musicResponsiveListItemRenderer);
+      if (song) songs.push(song);
+      return;
+    }
+    if (inside && node.continuationItemRenderer) {
+      next = findToken(node.continuationItemRenderer) ?? next;
+      return;
+    }
+    if (inside && node.nextContinuationData) next = node.nextContinuationData.continuation;
+    for (const [key, child] of Object.entries(node)) {
+      walk(child, inside ||
+        /^(musicPlaylistShelfRenderer|musicPlaylistShelfContinuation|appendContinuationItemsAction)$/
+          .test(key));
+    }
+  })(response.data, false);
+
+  return { songs, next };
+}
+
+app.get("/api/playlist", async (req, res) => {
+  const id = String(req.query.id || "").replace(/^VL/, "");
+  const token = String(req.query.token || "");
+  if (!/^[\w-]{10,100}$/.test(id)) return fail(res, 400, "Parameter id tidak valid");
+  if (token.length > 5000) return fail(res, 400, "Token tidak valid");
+
+  try {
+    const { data, source } = await playlistCache(
+      `${id}:${token}`,
+      () => fetchPlaylist(id, token),
+      (d) => d.songs.length > 0,
+    );
+    if (data.songs.length) cdnCache(res, 600, 3600);
+    res.set("X-Cache", source);
+    res.json({
+      success: true,
+      id,
+      total: data.songs.length,
+      nextPageToken: data.next,
+      results: data.songs,
+    });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil playlist");
   }
 });
 
