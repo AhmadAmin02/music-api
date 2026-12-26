@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import express from "express";
 import { Innertube } from "youtubei.js";
+import { createDbApi } from "./db-api.js";
 
 // ===== Cache =====
 // Cache memori + penggabungan request yang sama
@@ -85,7 +86,7 @@ function toViews(value) {
 }
 
 // Sampul YouTube Music bisa diperbesar lewat parameter ukuran di URL
-const toHD = (url, size = 1200) =>
+const toHD = (url, size = 900) =>
   url?.replace(/=w\d+-h\d+/, `=w${size}-h${size}`) ?? null;
 
 // Susun info lagu dari musicResponsiveListItemRenderer
@@ -618,6 +619,11 @@ app.set("trust proxy", true); // supaya req.protocol = https di Vercel
 app.use((req, res, next) => {
   res.set("Access-Control-Allow-Origin", "*");
   res.set("Cache-Control", "no-store");
+  if (req.method === "OPTIONS") {
+    res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE");
+    return res.sendStatus(204);
+  }
   next();
 });
 
@@ -638,9 +644,13 @@ app.get("/", (req, res) => {
       "/api/search/next?token=<nextPageToken>",
       "/api/lyrics?title=<judul>&artist=<artis>&duration=<detik>&lang=id",
       "/api/languages?hl=id",
+      "/api/auth/device", "/api/me",
+      "/api/me/likes", "/api/me/downloads", "/api/me/history", "/api/me/playlists",
+      "/api/rising?country=ID",
       "/api/trending?country=ID",
       "/api/trending/countries",
       "/api/picks?country=ID",
+      "/api/mix?id=<id lagu yang diputar>&token=<nextPageToken>",
       "/api/album?id=<id album>",
       "/api/recommendations?id=<id video, opsional>",
       "/api/playlist?id=<id playlist>&token=<nextPageToken>",
@@ -1219,18 +1229,20 @@ async function chartSongs(country) {
 }
 
 // Radio YouTube Music: lagu/video yang mirip dengan satu lagu
-async function fetchRadio(id) {
+async function fetchRadio(id, continuation) {
   const yt = await getClient();
   const response = await yt.actions.execute("/next", {
-    videoId: id,
-    playlistId: `RDAMVM${id}`,
+    ...(continuation ? { continuation } : { videoId: id, playlistId: `RDAMVM${id}` }),
     client: "YTMUSIC",
     parse: false,
   });
 
   const songs = new Map();
+  let next = null;
   (function walk(node) {
     if (!node || typeof node !== "object") return;
+    const more = node.nextRadioContinuationData ?? node.nextContinuationData;
+    if (more?.continuation) next = more.continuation;
     const v = node.playlistPanelVideoRenderer;
     if (v) {
       const kind = v.navigationEndpoint?.watchEndpoint
@@ -1260,7 +1272,7 @@ async function fetchRadio(id) {
       if (key !== "counterpart") walk(child); // counterpart = versi ganda lagu yang sama
     }
   })(response.data);
-  return [...songs.values()];
+  return { songs: [...songs.values()], next };
 }
 
 // Kartu album/playlist dari halaman "rilis baru" dan beranda YouTube Music
@@ -1335,6 +1347,32 @@ app.get("/api/picks", async (req, res) => {
   }
 });
 
+// Mix: antrean "putar berikutnya", urutannya sama seperti dari YouTube Music
+app.get("/api/mix", async (req, res) => {
+  const id = getVideoId(req.query.id);
+  const token = String(req.query.token || "");
+  if (!id) return fail(res, 400, "Parameter id tidak valid");
+  if (token.length > 5000) return fail(res, 400, "Token tidak valid");
+
+  try {
+    const { data, source } = await radioCache(
+      `${id}:${token}`, () => fetchRadio(id, token), (d) => d.songs.length > 0,
+    );
+    if (data.songs.length) cdnCache(res, 1800);
+    res.set("X-Cache", source);
+    res.json({
+      success: true,
+      basedOn: id,
+      total: data.songs.length,
+      nextPageToken: data.songs.length ? data.next : null,
+      results: data.songs,
+    });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil mix");
+  }
+});
+
 // 10 rekomendasi: dari lagu yang dikirim (id), atau dari lagu chart acak
 app.get("/api/recommendations", async (req, res) => {
   const country = String(req.query.country || "ID").toUpperCase();
@@ -1345,8 +1383,8 @@ app.get("/api/recommendations", async (req, res) => {
   try {
     id ??= shuffle(await chartSongs(country))[0]?.id;
     if (!id) return fail(res, 502, "Belum ada lagu untuk acuan");
-    const { data } = await radioCache(id, () => fetchRadio(id), (d) => d.length > 0);
-    const results = shuffle(data).slice(0, 10);
+    const { data } = await radioCache(id, () => fetchRadio(id), (d) => d.songs.length > 0);
+    const results = shuffle(data.songs).slice(0, 10);
     res.json({ success: true, basedOn: id, total: results.length, results });
   } catch (error) {
     console.error(error);
@@ -1421,6 +1459,8 @@ app.get("/api/album", async (req, res) => {
     fail(res, 502, "Gagal mengambil album");
   }
 });
+
+app.use(createDbApi({ getClient, chartSongs }));
 
 app.use((req, res) => fail(res, 404, "Endpoint tidak ditemukan"));
 
