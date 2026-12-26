@@ -639,6 +639,8 @@ app.get("/", (req, res) => {
       "/api/lyrics?title=<judul>&artist=<artis>&duration=<detik>&lang=id",
       "/api/languages?hl=id",
       "/api/trending?country=ID",
+      "/api/picks?country=ID",
+      "/api/recommendations?id=<id video, opsional>",
       "/api/playlist?id=<id playlist>&token=<nextPageToken>",
       "/api/convert?url=<link atau id YouTube>&type=mp3",
       "/api/mp3?id=<id video>",
@@ -1142,6 +1144,105 @@ app.get("/api/trending", async (req, res) => {
   } catch (error) {
     console.error(error);
     fail(res, 502, "Gagal mengambil trending");
+  }
+});
+
+// ===== Pilihan & rekomendasi =====
+const radioCache = createCache({ ttl: 30 * 60 * 1000, max: 300 });
+
+function shuffle(list) {
+  const out = [...list];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+async function chartSongs(country) {
+  const { data } = await trendingCache(
+    country,
+    () => fetchCharts(country),
+    (d) => d.trending.length > 0 && d.artists.length > 0,
+  );
+  return data.trending.map(({ rank, ...song }) => song);
+}
+
+// Radio YouTube Music: lagu/video yang mirip dengan satu lagu
+async function fetchRadio(id) {
+  const yt = await getClient();
+  const response = await yt.actions.execute("/next", {
+    videoId: id,
+    playlistId: `RDAMVM${id}`,
+    client: "YTMUSIC",
+    parse: false,
+  });
+
+  const songs = new Map();
+  (function walk(node) {
+    if (!node || typeof node !== "object") return;
+    const v = node.playlistPanelVideoRenderer;
+    if (v) {
+      const kind = v.navigationEndpoint?.watchEndpoint
+        ?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType;
+      const column = (runs = []) => ({
+        musicResponsiveListItemFlexColumnRenderer: { text: { runs } },
+      });
+      // disamakan bentuknya supaya bisa dibaca toSong
+      const song = v.videoId !== id && toSong({
+        playlistItemData: { videoId: v.videoId },
+        flexColumns: [
+          column(v.title?.runs),
+          column([...(v.longBylineText?.runs ?? []), ...(v.lengthText?.runs ?? [])]),
+        ],
+        thumbnail: { musicThumbnailRenderer: { thumbnail: v.thumbnail } },
+      }, true);
+      if (song) {
+        if (kind && kind !== "MUSIC_VIDEO_TYPE_ATV") {
+          song.type = "video";
+          song.url = `https://www.youtube.com/watch?v=${song.id}`;
+        }
+        songs.set(song.id, song);
+      }
+      return;
+    }
+    for (const [key, child] of Object.entries(node)) {
+      if (key !== "counterpart") walk(child); // counterpart = versi ganda lagu yang sama
+    }
+  })(response.data);
+  return [...songs.values()];
+}
+
+// 10 pilihan acak dari chart
+app.get("/api/picks", async (req, res) => {
+  const country = String(req.query.country || "ID").toUpperCase();
+  if (!/^[A-Z]{2}$/.test(country)) return fail(res, 400, "Parameter country tidak valid");
+
+  try {
+    const results = shuffle(await chartSongs(country)).slice(0, 10);
+    res.json({ success: true, total: results.length, results });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil pilihan");
+  }
+});
+
+// 10 rekomendasi: dari lagu yang dikirim (id), atau dari lagu chart acak
+app.get("/api/recommendations", async (req, res) => {
+  const country = String(req.query.country || "ID").toUpperCase();
+  let id = req.query.id ? getVideoId(req.query.id) : null;
+  if (!/^[A-Z]{2}$/.test(country)) return fail(res, 400, "Parameter country tidak valid");
+  if (req.query.id && !id) return fail(res, 400, "Parameter id tidak valid");
+
+  try {
+    id ??= shuffle(await chartSongs(country))[0]?.id;
+    if (!id) return fail(res, 502, "Belum ada lagu untuk acuan");
+    const { data } = await radioCache(id, () => fetchRadio(id), (d) => d.length > 0);
+    const results = shuffle(data).slice(0, 10);
+    res.json({ success: true, basedOn: id, total: results.length, results });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil rekomendasi");
   }
 });
 
