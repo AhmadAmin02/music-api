@@ -640,6 +640,7 @@ app.get("/", (req, res) => {
       "/api/languages?hl=id",
       "/api/trending?country=ID",
       "/api/picks?country=ID",
+      "/api/album?id=<id album>",
       "/api/recommendations?id=<id video, opsional>",
       "/api/playlist?id=<id playlist>&token=<nextPageToken>",
       "/api/convert?url=<link atau id YouTube>&type=mp3",
@@ -1213,13 +1214,71 @@ async function fetchRadio(id) {
   return [...songs.values()];
 }
 
-// 10 pilihan acak dari chart
+// Kartu album/playlist dari halaman "rilis baru" dan beranda YouTube Music
+const shelfCache = createCache({ ttl: 60 * 60 * 1000, max: 10 });
+
+async function fetchShelf(browseId) {
+  const yt = await getClient();
+  const response = await yt.actions.execute("/browse", {
+    browseId, client: "YTMUSIC", parse: false,
+  });
+
+  const cards = new Map();
+  (function walk(node) {
+    if (!node || typeof node !== "object") return;
+    const card = node.musicTwoRowItemRenderer;
+    if (card) {
+      const target = card.navigationEndpoint?.browseEndpoint?.browseId ?? "";
+      const type = target.startsWith("VL") ? "playlist"
+        : target.startsWith("MPRE") ? "album" : null;
+      if (type) {
+        const id = type === "playlist" ? target.slice(2) : target;
+        cards.set(id, {
+          id,
+          type,
+          title: joinRuns(card.title?.runs),
+          info: joinRuns(card.subtitle?.runs),
+          url: type === "playlist"
+            ? `https://music.youtube.com/playlist?list=${id}`
+            : `https://music.youtube.com/browse/${id}`,
+          thumbnail: toHD(
+            card.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails?.at(-1)?.url,
+          ),
+        });
+      }
+      return;
+    }
+    Object.values(node).forEach(walk);
+  })(response.data);
+  return [...cards.values()];
+}
+
+// kalau satu sumber gagal, pilihan lainnya tetap tampil
+async function shelf(browseId, type) {
+  try {
+    const { data } = await shelfCache(
+      browseId, () => fetchShelf(browseId), (d) => d.length > 0,
+    );
+    return data.filter((c) => c.type === type);
+  } catch (error) {
+    console.error(error);
+    return [];
+  }
+}
+
+// 10 pilihan acak: lagu/video, playlist, dan album
 app.get("/api/picks", async (req, res) => {
   const country = String(req.query.country || "ID").toUpperCase();
   if (!/^[A-Z]{2}$/.test(country)) return fail(res, 400, "Parameter country tidak valid");
 
   try {
-    const results = shuffle(await chartSongs(country)).slice(0, 10);
+    const [songs, playlists, albums] = await Promise.all([
+      chartSongs(country),
+      shelf("FEmusic_home", "playlist"),
+      shelf("FEmusic_new_releases_albums", "album"),
+    ]);
+    const cards = [...shuffle(playlists).slice(0, 2), ...shuffle(albums).slice(0, 2)];
+    const results = shuffle([...shuffle(songs).slice(0, 10 - cards.length), ...cards]);
     res.json({ success: true, total: results.length, results });
   } catch (error) {
     console.error(error);
@@ -1243,6 +1302,74 @@ app.get("/api/recommendations", async (req, res) => {
   } catch (error) {
     console.error(error);
     fail(res, 502, "Gagal mengambil rekomendasi");
+  }
+});
+
+// ===== Isi album =====
+const albumCache = createCache({ ttl: 60 * 60 * 1000, max: 200 });
+
+async function fetchAlbum(id) {
+  const yt = await getClient();
+  const response = await yt.actions.execute("/browse", {
+    browseId: id, client: "YTMUSIC", parse: false,
+  });
+
+  let header = null;
+  const rows = [];
+  (function walk(node, inside) {
+    if (!node || typeof node !== "object") return;
+    header ??= node.musicResponsiveHeaderRenderer ?? node.musicDetailHeaderRenderer ?? null;
+    if (node.musicResponsiveListItemRenderer) {
+      if (inside) rows.push(node.musicResponsiveListItemRenderer);
+      return;
+    }
+    for (const [key, child] of Object.entries(node)) {
+      walk(child, inside || key === "musicShelfRenderer");
+    }
+  })(response.data, false);
+
+  const join = (runs) => runs?.map((r) => r.text).join("") || null;
+  const artist = join(header?.straplineTextOne?.runs);
+  const thumbnail = toHD(
+    header?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails?.at(-1)?.url,
+  );
+  const album = { id, title: join(header?.title?.runs), artist,
+    info: join(header?.subtitle?.runs), thumbnail };
+
+  // di halaman album, artis & sampul sering hanya ada di header
+  const songs = rows.map((row) => {
+    const song = toPlaylistSong(row);
+    if (!song) return null;
+    const hasArtist =
+      row.flexColumns?.[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.length;
+    const name = hasArtist ? song.artist : artist ?? "";
+    return {
+      ...song,
+      artist: name,
+      artists: hasArtist ? song.artists : [{ id: null, name }],
+      channel: hasArtist ? song.channel : { id: null, name },
+      album: { id, name: album.title },
+      thumbnail: song.thumbnail ?? thumbnail,
+    };
+  }).filter(Boolean);
+
+  return { album, songs };
+}
+
+app.get("/api/album", async (req, res) => {
+  const id = String(req.query.id || "");
+  if (!/^MPRE[\w-]{5,100}$/.test(id)) return fail(res, 400, "Parameter id tidak valid");
+
+  try {
+    const { data, source } = await albumCache(
+      id, () => fetchAlbum(id), (d) => d.songs.length > 0,
+    );
+    if (data.songs.length) cdnCache(res, 3600, 3600);
+    res.set("X-Cache", source);
+    res.json({ success: true, album: data.album, total: data.songs.length, results: data.songs });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil album");
   }
 });
 
