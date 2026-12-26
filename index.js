@@ -638,6 +638,7 @@ app.get("/", (req, res) => {
       "/api/search/next?token=<nextPageToken>",
       "/api/lyrics?title=<judul>&artist=<artis>&duration=<detik>&lang=id",
       "/api/languages?hl=id",
+      "/api/trending?country=ID",
       "/api/playlist?id=<id playlist>&token=<nextPageToken>",
       "/api/convert?url=<link atau id YouTube>&type=mp3",
       "/api/mp3?id=<id video>",
@@ -1058,6 +1059,89 @@ app.get("/api/playlist", async (req, res) => {
   } catch (error) {
     console.error(error);
     fail(res, 502, "Gagal mengambil playlist");
+  }
+});
+
+// ===== Trending / chart YouTube Music =====
+const trendingCache = createCache({ ttl: 60 * 60 * 1000, max: 100 });
+const TRENDS = { ARROW_DROP_UP: "up", ARROW_DROP_DOWN: "down", ARROW_CHART_NEUTRAL: "neutral" };
+const joinRuns = (runs) => runs?.map((r) => r.text).join("") || null;
+
+async function fetchCharts(country) {
+  const yt = await getClient();
+  const response = await yt.actions.execute("/browse", {
+    browseId: "FEmusic_charts",
+    formData: { selectedValues: [country] },
+    client: "YTMUSIC",
+    parse: false,
+  });
+
+  const playlists = new Map();
+  const artists = new Map();
+  (function walk(node) {
+    if (!node || typeof node !== "object") return;
+
+    const card = node.musicTwoRowItemRenderer;
+    if (card) {
+      const browseId = card.navigationEndpoint?.browseEndpoint?.browseId;
+      if (browseId?.startsWith("VL")) {
+        const id = browseId.slice(2);
+        playlists.set(id, {
+          id,
+          type: "playlist",
+          title: joinRuns(card.title?.runs),
+          info: joinRuns(card.subtitle?.runs),
+          url: `https://music.youtube.com/playlist?list=${id}`,
+          thumbnail: toHD(
+            card.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails?.at(-1)?.url,
+          ),
+        });
+      }
+      return;
+    }
+
+    const row = node.musicResponsiveListItemRenderer;
+    if (row) {
+      const artist = toCard(row, "artists");
+      if (artist?.id.startsWith("UC")) {
+        const index = row.customIndexColumn?.musicCustomIndexColumnRenderer;
+        artists.set(artist.id, {
+          ...artist,
+          rank: Number(joinRuns(index?.text?.runs)) || null,
+          trend: TRENDS[index?.icon?.iconType] ?? null,
+        });
+      }
+      return;
+    }
+    Object.values(node).forEach(walk);
+  })(response.data);
+
+  // lagu/video trending diambil dari playlist chart (utamakan yang berjudul "Trending")
+  const list = [...playlists.values()];
+  const chart = list.find((p) => /trending/i.test(p.title)) ?? list[0];
+  const songs = chart ? (await fetchPlaylist(chart.id)).songs : [];
+
+  return {
+    chart: chart ? { id: chart.id, title: chart.title } : null,
+    trending: songs.map((song, i) => ({ ...song, rank: i + 1 })),
+    artists: [...artists.values()],
+    playlists: list,
+  };
+}
+
+app.get("/api/trending", async (req, res) => {
+  const country = String(req.query.country || "ID").toUpperCase();
+  if (!/^[A-Z]{2}$/.test(country)) return fail(res, 400, "Parameter country tidak valid");
+
+  try {
+    const complete = (d) => d.trending.length > 0 && d.artists.length > 0;
+    const { data, source } = await trendingCache(country, () => fetchCharts(country), complete);
+    if (complete(data)) cdnCache(res, 3600, 3600);
+    res.set("X-Cache", source);
+    res.json({ success: true, country, ...data });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil trending");
   }
 });
 
