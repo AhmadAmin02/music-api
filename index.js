@@ -608,6 +608,7 @@ app.get("/", (req, res) => {
       "/api/search?q=<kata kunci>",
       "/api/search/next?token=<nextPageToken>",
       "/api/lyrics?title=<judul>&artist=<artis>&duration=<detik>&lang=id",
+      "/api/languages?hl=id",
       "/api/convert?url=<link atau id YouTube>&type=mp3",
       "/api/mp3?id=<id video>",
       "/api/download?id=<id video>&type=mp3",
@@ -816,6 +817,36 @@ app.get("/api/lyrics", async (req, res) => {
   } catch (error) {
     console.error(error);
     fail(res, 502, "Gagal mengambil lirik");
+  }
+});
+
+// Daftar semua bahasa terjemahan, diambil langsung dari Google Translate
+const languageCache = createCache({ ttl: 24 * 3600 * 1000, max: 50 });
+
+app.get("/api/languages", async (req, res) => {
+  const hl = String(req.query.hl || "id"); // bahasa untuk nama-namanya
+  if (!/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(hl)) return fail(res, 400, "Parameter hl tidak valid");
+
+  try {
+    const { data, source } = await languageCache(hl, async () => {
+      const response = await fetch(
+        `https://translate.googleapis.com/translate_a/l?client=gtx&hl=${hl}`,
+        { signal: AbortSignal.timeout(8000) },
+      );
+      if (!response.ok) throw new Error(`Translate HTTP ${response.status}`);
+      const { tl = {} } = await response.json();
+      const list = Object.entries(tl)
+        .map(([code, name]) => ({ code, name }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      if (!list.length) throw new Error("Daftar bahasa kosong");
+      return list;
+    });
+    cdnCache(res, 86400);
+    res.set("X-Cache", source);
+    res.json({ success: true, total: data.length, languages: data });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Gagal mengambil daftar bahasa");
   }
 });
 
