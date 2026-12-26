@@ -1358,14 +1358,16 @@ app.get("/api/mix", async (req, res) => {
     const { data, source } = await radioCache(
       `${id}:${token}`, () => fetchRadio(id, token), (d) => d.songs.length > 0,
     );
-    if (data.songs.length) cdnCache(res, 1800);
+    // shuffle=1: diacak tiap request, jadi tidak disimpan di CDN
+    const mixed = req.query.shuffle === "1";
+    if (data.songs.length && !mixed) cdnCache(res, 1800);
     res.set("X-Cache", source);
     res.json({
       success: true,
       basedOn: id,
       total: data.songs.length,
       nextPageToken: data.songs.length ? data.next : null,
-      results: data.songs,
+      results: mixed ? shuffle(data.songs) : data.songs,
     });
   } catch (error) {
     console.error(error);
