@@ -312,6 +312,7 @@ function readToken(token) {
       (s.c === null || typeof s.c === "string") &&
       Number.isInteger(s.o) && s.o >= 0 &&
       Number.isInteger(s.p) && s.p >= 1 &&
+      (s.t === undefined || TYPES.includes(s.t)) &&
       (s.x === undefined ||
         (Array.isArray(s.x) && s.x.length <= 400 && s.x.every((k) => typeof k === "string")));
     return valid ? s : null;
@@ -633,7 +634,7 @@ app.get("/", (req, res) => {
   res.json({
     success: true,
     endpoints: [
-      "/api/search?q=<kata kunci>",
+      "/api/search?q=<kata kunci>&type=<song|video|artist|album|playlist|channel, opsional>",
       "/api/search/next?token=<nextPageToken>",
       "/api/lyrics?title=<judul>&artist=<artis>&duration=<detik>&lang=id",
       "/api/languages?hl=id",
@@ -692,16 +693,90 @@ async function sendSearch(res, state) {
   }
 }
 
+// ===== Pencarian satu tipe saja (?type=) =====
+const TYPES = ["song", "video", "artist", "album", "playlist", "channel"];
+const typedCache = createCache({ ttl: 10 * 60 * 1000, max: 300 });
+
+async function fetchTyped(type, q, continuation) {
+  const yt = await getClient();
+  const params = type === "song" ? SONGS_ONLY : FILTERS[`${type}s`];
+  const response = await yt.actions.execute("/search", {
+    ...(continuation ? { continuation } : { query: q, params }),
+    client: "YTMUSIC",
+    parse: false,
+  });
+
+  const items = [];
+  let next = null;
+  (function walk(node) {
+    if (!node || typeof node !== "object") return;
+    const row = node.musicResponsiveListItemRenderer;
+    if (row) {
+      const item = type === "song" ? toSong(row) : toCard(row, `${type}s`);
+      if (item) items.push(item);
+      return;
+    }
+    const token =
+      node.nextContinuationData?.continuation ??
+      node.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+    if (token) next = token;
+    Object.values(node).forEach(walk);
+  })(response.data);
+  return { items, next };
+}
+
+async function sendTyped(res, { q, t, c = null, o = 0, p = 1 }) {
+  try {
+    const results = new Map();
+    let state = { c, o };
+
+    // sambung batch sampai genap 10 atau hasil habis
+    for (let i = 0; i < 5 && state && results.size < PAGE_SIZE; i++) {
+      const { data } = await typedCache(
+        state.c ? `${t}:c:${state.c}` : `${t}:q:${q.toLowerCase()}`,
+        () => fetchTyped(t, q, state.c),
+        (d) => d.items.length > 0,
+      );
+      let offset = state.o;
+      while (offset < data.items.length && results.size < PAGE_SIZE) {
+        results.set(data.items[offset].id, data.items[offset]);
+        offset++;
+      }
+      if (offset < data.items.length) state = { c: state.c, o: offset };
+      else state = data.next ? { c: data.next, o: 0 } : null;
+    }
+
+    if (results.size) cdnCache(res, 600, 3600);
+    res.json({
+      success: true,
+      query: q,
+      type: t,
+      page: p,
+      total: results.size,
+      nextPageToken: state && results.size
+        ? createToken({ q, t, ...state, p: p + 1 })
+        : null,
+      results: [...results.values()],
+    });
+  } catch (error) {
+    console.error(error);
+    fail(res, 502, "Pencarian YouTube gagal");
+  }
+}
+
 app.get("/api/search", async (req, res) => {
   const q = String(req.query.q || "").trim();
   if (!q || q.length > 200) return fail(res, 400, "Parameter q tidak valid");
-  await sendSearch(res, { q });
+  const type = String(req.query.type || "").toLowerCase().replace(/s$/, "");
+  if (!type) return sendSearch(res, { q });
+  if (!TYPES.includes(type)) return fail(res, 400, `type harus salah satu: ${TYPES.join(", ")}`);
+  await sendTyped(res, { q, t: type });
 });
 
 app.get("/api/search/next", async (req, res) => {
   const state = readToken(String(req.query.token || ""));
   if (!state) return fail(res, 400, "Token tidak valid atau kedaluwarsa");
-  await sendSearch(res, state);
+  await (state.t ? sendTyped(res, state) : sendSearch(res, state));
 });
 
 app.get("/api/convert", async (req, res) => {
