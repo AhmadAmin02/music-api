@@ -966,11 +966,20 @@ function toPlaylistSong(item) {
       (c) => c.musicResponsiveListItemFixedColumnRenderer?.text?.runs ?? [],
     ),
   ];
-  return toSong({
+  const kind =
+    item.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
+      ?.playNavigationEndpoint?.watchEndpoint?.watchEndpointMusicSupportedConfigs
+      ?.watchEndpointMusicConfig?.musicVideoType;
+  const song = toSong({
     ...item,
     flexColumns: [title, { musicResponsiveListItemFlexColumnRenderer: { text: { runs } } }]
       .filter(Boolean),
-  });
+  }, true);
+  if (song && kind && kind !== "MUSIC_VIDEO_TYPE_ATV") {
+    song.type = "video";
+    song.url = `https://www.youtube.com/watch?v=${song.id}`;
+  }
+  return song;
 }
 
 function findToken(node) {
@@ -993,10 +1002,12 @@ async function fetchPlaylist(id, continuation) {
 
   const songs = [];
   let next = null;
+  let rows = 0;
   // inside = sedang di daftar lagu playlist (bukan bagian rekomendasi)
   (function walk(node, inside) {
     if (!node || typeof node !== "object") return;
     if (node.musicResponsiveListItemRenderer) {
+      rows++;
       const song = inside && toPlaylistSong(node.musicResponsiveListItemRenderer);
       if (song) songs.push(song);
       return;
@@ -1008,11 +1019,18 @@ async function fetchPlaylist(id, continuation) {
     if (inside && node.nextContinuationData) next = node.nextContinuationData.continuation;
     for (const [key, child] of Object.entries(node)) {
       walk(child, inside ||
-        /^(musicPlaylistShelfRenderer|musicPlaylistShelfContinuation|appendContinuationItemsAction)$/
+        /^(musicPlaylistShelfRenderer|musicPlaylistShelfContinuation|musicShelfRenderer|musicShelfContinuation|appendContinuationItemsAction)$/
           .test(key));
     }
   })(response.data, false);
 
+  // bantuan debug kalau hasilnya kosong
+  if (!songs.length) {
+    console.warn("Playlist kosong", {
+      id, rows, keys: Object.keys(response.data ?? {}),
+      contents: Object.keys(response.data?.contents ?? {}),
+    });
+  }
   return { songs, next };
 }
 
