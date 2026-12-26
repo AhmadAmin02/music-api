@@ -784,7 +784,7 @@ app.get("/api/lyrics", async (req, res) => {
   if (!title || title.length > 200) return fail(res, 400, "Parameter title tidak valid");
   if (!artist || artist.length > 200) return fail(res, 400, "Parameter artist tidak valid");
   if (!Number.isInteger(duration) || duration <= 0) return fail(res, 400, "Parameter duration tidak valid");
-  if (!/^[a-z]{2,3}(-[A-Z]{2})?$/.test(lang)) return fail(res, 400, "Parameter lang tidak valid");
+  if (!/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(lang)) return fail(res, 400, "Parameter lang tidak valid");
 
   try {
     const video = {
