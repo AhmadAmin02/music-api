@@ -42,6 +42,15 @@ export function createDbApi({ getClient, chartSongs }) {
           FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE)`,
         `avatars (user_id INT PRIMARY KEY, data MEDIUMBLOB NOT NULL,
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
+      `progress (user_id INT NOT NULL, song_id VARCHAR(11) NOT NULL, position INT NOT NULL,
+        data TEXT NOT NULL, updated_at TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (user_id, song_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
+      `searches (user_id INT NOT NULL, query VARCHAR(100) NOT NULL,
+        searched_at TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3), PRIMARY KEY (user_id, query),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
+      `settings (user_id INT PRIMARY KEY, data TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
       `song_stats (country CHAR(2) NOT NULL, day DATE NOT NULL, song_id VARCHAR(11) NOT NULL,
           views BIGINT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (country, day, song_id))`,
       ];
@@ -280,6 +289,107 @@ export function createDbApi({ getClient, chartSongs }) {
       res.json({ success: true });
     }));
   }
+
+  // ===== Posisi terakhir diputar (detik) =====
+  router.post("/api/me/progress", auth(async (req, res) => {
+    const song = toSaved(req.body?.song);
+    const position = Math.floor(Number(req.body?.position));
+    if (!song) return fail(res, 400, "Data song tidak valid");
+    if (!(position >= 0 && position <= 86400)) return fail(res, 400, "position tidak valid");
+    await sql(
+      `INSERT INTO progress (user_id, song_id, position, data) VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE position = VALUES(position), data = VALUES(data),
+       updated_at = CURRENT_TIMESTAMP(3)`,
+      [req.userId, song.id, position, JSON.stringify(song)],
+    );
+    res.json({ success: true });
+  }));
+
+  // daftar "lanjutkan menonton"
+  router.get("/api/me/progress", auth(async (req, res) => {
+    const rows = await sql(
+      `SELECT data, position FROM progress WHERE user_id = ?
+       ORDER BY updated_at DESC LIMIT 50 OFFSET ${offsetOf(req)}`,
+      [req.userId],
+    );
+    res.json({ success: true,
+      results: rows.map((r) => ({ song: JSON.parse(r.data), position: r.position })) });
+  }));
+
+  router.get("/api/me/progress/:songId", auth(async (req, res) => {
+    const [row] = await sql("SELECT position FROM progress WHERE user_id = ? AND song_id = ?",
+      [req.userId, String(req.params.songId)]);
+    res.json({ success: true, position: row?.position ?? 0 });
+  }));
+
+  // ===== Pencarian terakhir (maks. 20) =====
+  const cleanQuery = (value) => String(value || "").trim().replace(/\s+/g, " ").slice(0, 100);
+
+  router.get("/api/me/searches", auth(async (req, res) => {
+    const rows = await sql(
+      "SELECT query FROM searches WHERE user_id = ? ORDER BY searched_at DESC LIMIT 20",
+      [req.userId],
+    );
+    res.json({ success: true, results: rows.map((r) => r.query) });
+  }));
+
+  router.post("/api/me/searches", auth(async (req, res) => {
+    const query = cleanQuery(req.body?.q);
+    if (!query) return fail(res, 400, "q tidak valid");
+    await sql(
+      `INSERT INTO searches (user_id, query) VALUES (?, ?)
+       ON DUPLICATE KEY UPDATE query = VALUES(query), searched_at = CURRENT_TIMESTAMP(3)`,
+      [req.userId, query],
+    );
+    // buang yang lebih lama dari 20 terbaru
+    await sql(
+      `DELETE FROM searches WHERE user_id = ? AND searched_at < (
+        SELECT searched_at FROM (SELECT searched_at FROM searches WHERE user_id = ?
+        ORDER BY searched_at DESC LIMIT 1 OFFSET 19) AS t)`,
+      [req.userId, req.userId],
+    );
+    res.json({ success: true });
+  }));
+
+  // ?q=... hapus satu, tanpa q hapus semua
+  router.delete("/api/me/searches", auth(async (req, res) => {
+    const query = cleanQuery(req.query.q);
+    await sql(`DELETE FROM searches WHERE user_id = ?${query ? " AND query = ?" : ""}`,
+      query ? [req.userId, query] : [req.userId]);
+    res.json({ success: true });
+  }));
+
+  // ===== Settings aplikasi (JSON bebas) =====
+  async function readSettings(userId) {
+    const [row] = await sql("SELECT data FROM settings WHERE user_id = ?", [userId]);
+    return row ? JSON.parse(row.data) : {};
+  }
+
+  router.get("/api/me/settings", auth(async (req, res) => {
+    res.json({ success: true, settings: await readSettings(req.userId) });
+  }));
+
+  // hanya key yang dikirim yang diubah, key lain tetap
+  router.patch("/api/me/settings", auth(async (req, res) => {
+    const changes = req.body?.settings;
+    if (!changes || typeof changes !== "object" || Array.isArray(changes)) {
+      return fail(res, 400, "settings harus berupa object");
+    }
+    const settings = { ...(await readSettings(req.userId)), ...changes };
+    const data = JSON.stringify(settings);
+    if (Buffer.byteLength(data) > 20000) return fail(res, 413, "Settings terlalu besar");
+    await sql(
+      "INSERT INTO settings (user_id, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data)",
+      [req.userId, data],
+    );
+    res.json({ success: true, settings });
+  }));
+
+  // reset ke default aplikasi
+  router.delete("/api/me/settings", auth(async (req, res) => {
+    await sql("DELETE FROM settings WHERE user_id = ?", [req.userId]);
+    res.json({ success: true });
+  }));
 
   // ===== Playlist buatan sendiri =====
   router.get("/api/me/playlists", auth(async (req, res) => {
