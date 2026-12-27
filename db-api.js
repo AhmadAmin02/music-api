@@ -51,6 +51,15 @@ export function createDbApi({ getClient, chartSongs }) {
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
       `settings (user_id INT PRIMARY KEY, data TEXT NOT NULL,
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
+      `listening (user_id INT NOT NULL, day DATE NOT NULL, song_id VARCHAR(11) NOT NULL,
+        seconds INT NOT NULL, plays INT NOT NULL, data TEXT NOT NULL,
+        PRIMARY KEY (user_id, day, song_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
+      `events (id BIGINT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL,
+        type VARCHAR(40) NOT NULL, data TEXT NOT NULL,
+        created_at TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3), KEY (user_id, type, id),
+        KEY (user_id, created_at),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
       `song_stats (country CHAR(2) NOT NULL, day DATE NOT NULL, song_id VARCHAR(11) NOT NULL,
           views BIGINT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (country, day, song_id))`,
       ];
@@ -388,6 +397,95 @@ export function createDbApi({ getClient, chartSongs }) {
   // reset ke default aplikasi
   router.delete("/api/me/settings", auth(async (req, res) => {
     await sql("DELETE FROM settings WHERE user_id = ?", [req.userId]);
+    res.json({ success: true });
+  }));
+
+  // ===== Aktivitas mendengarkan =====
+  router.post("/api/me/activity", auth(async (req, res) => {
+    const song = toSaved(req.body?.song);
+    const seconds = Math.floor(Number(req.body?.seconds));
+    if (!song) return fail(res, 400, "Data song tidak valid");
+    if (!(seconds >= 1 && seconds <= 3600)) return fail(res, 400, "seconds harus 1-3600");
+    await sql(
+      `INSERT INTO listening (user_id, day, song_id, seconds, plays, data) VALUES (?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE seconds = seconds + VALUES(seconds),
+       plays = plays + VALUES(plays), data = VALUES(data)`,
+      [req.userId, wibDay(), song.id, seconds, req.body.play === true ? 1 : 0, JSON.stringify(song)],
+    );
+    res.json({ success: true });
+  }));
+
+  // ringkasan N hari terakhir (tanggal WIB)
+  router.get("/api/me/activity", auth(async (req, res) => {
+    const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
+    const from = new Date(Date.now() + 7 * 3600 * 1000 - (days - 1) * 86400 * 1000)
+      .toISOString().slice(0, 10);
+    const where = "FROM listening WHERE user_id = ? AND day >= ?";
+    const params = [req.userId, from];
+    const [songs, daily] = await Promise.all([
+      sql(`SELECT MAX(data) AS data, SUM(seconds) AS seconds, SUM(plays) AS plays
+           ${where} GROUP BY song_id ORDER BY seconds DESC`, params),
+      sql(`SELECT DATE_FORMAT(day, '%Y-%m-%d') AS date, SUM(seconds) AS seconds
+           ${where} GROUP BY day ORDER BY day`, params),
+    ]);
+
+    const list = songs.map((r) => ({
+      song: JSON.parse(r.data), seconds: Number(r.seconds), plays: Number(r.plays),
+    }));
+    const artists = new Map();
+    for (const { song, seconds } of list) {
+      if (song.artist) artists.set(song.artist, (artists.get(song.artist) ?? 0) + seconds);
+    }
+    res.json({
+      success: true,
+      totalSeconds: list.reduce((sum, s) => sum + s.seconds, 0),
+      totalPlays: list.reduce((sum, s) => sum + s.plays, 0),
+      topSongs: list.slice(0, 10),
+      topArtists: [...artists].sort((a, b) => b[1] - a[1]).slice(0, 10)
+        .map(([name, seconds]) => ({ name, seconds })),
+      daily: daily.map((r) => ({ date: r.date, seconds: Number(r.seconds) })),
+    });
+  }));
+
+  // ===== Log aktivitas bebas (disimpan 90 hari) =====
+  router.post("/api/me/events", auth(async (req, res) => {
+    const events = req.body?.events;
+    if (!Array.isArray(events) || !events.length || events.length > 50) {
+      return fail(res, 400, "events harus berisi 1-50 item");
+    }
+    const rows = [];
+    for (const event of events) {
+      const type = String(event?.type || "");
+      const data = JSON.stringify(event?.data ?? {});
+      if (!/^[a-z_]{2,40}$/.test(type) || data.length > 2000) {
+        return fail(res, 400, "type atau data event tidak valid");
+      }
+      rows.push([req.userId, type, data]);
+    }
+    await sql(
+      `INSERT INTO events (user_id, type, data) VALUES ${rows.map(() => "(?, ?, ?)").join(", ")}`,
+      rows.flat(),
+    );
+    await sql("DELETE FROM events WHERE user_id = ? AND created_at < NOW() - INTERVAL 90 DAY",
+      [req.userId]);
+    res.json({ success: true, saved: rows.length });
+  }));
+
+  router.get("/api/me/events", auth(async (req, res) => {
+    const type = String(req.query.type || "");
+    const rows = await sql(
+      `SELECT type, data, UNIX_TIMESTAMP(created_at) AS at FROM events
+       WHERE user_id = ?${type ? " AND type = ?" : ""}
+       ORDER BY id DESC LIMIT 50 OFFSET ${offsetOf(req)}`,
+      type ? [req.userId, type] : [req.userId],
+    );
+    res.json({ success: true, results: rows.map((r) => ({
+      type: r.type, data: JSON.parse(r.data), at: Math.round(Number(r.at) * 1000),
+    })) });
+  }));
+
+  router.delete("/api/me/events", auth(async (req, res) => {
+    await sql("DELETE FROM events WHERE user_id = ?", [req.userId]);
     res.json({ success: true });
   }));
 
