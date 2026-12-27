@@ -18,11 +18,15 @@ export function createDbApi({ getClient, chartSongs }) {
       const pool = mysql.createPool({
         uri: process.env.DATABASE_URL, // mysql://user:password@host:3306/nama_db
         connectionLimit: 3,
-        ssl: process.env.DB_SSL === "true" ? { rejectUnauthorized: true } : undefined,
+        ssl: process.env.DB_SSL === "true" ? {
+          rejectUnauthorized: true,
+          // isi DB_CA kalau sertifikatnya buatan sendiri (isi file ca.pem)
+          ...(process.env.DB_CA && { ca: process.env.DB_CA.replace(/\\n/g, "\n") }),
+        } : undefined,
       });
       const tables = [
         `users (id INT AUTO_INCREMENT PRIMARY KEY, username VARCHAR(30) NOT NULL,
-          name VARCHAR(80) NOT NULL, avatar VARCHAR(500), device CHAR(64) NOT NULL, UNIQUE KEY (device, username),
+          name VARCHAR(80) NOT NULL, avatar VARCHAR(500), device CHAR(64) NOT NULL, UNIQUE KEY (username), UNIQUE KEY (device, name),
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
         // kind: likes / downloads / history
         `library (user_id INT NOT NULL, kind VARCHAR(10) NOT NULL, song_id VARCHAR(11) NOT NULL,
@@ -30,13 +34,15 @@ export function createDbApi({ getClient, chartSongs }) {
           PRIMARY KEY (user_id, kind, song_id),
           FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
         `playlists (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL,
-          name VARCHAR(100) NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          name VARCHAR(100) NOT NULL, is_public TINYINT(1) NOT NULL DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
         `playlist_songs (playlist_id INT NOT NULL, song_id VARCHAR(11) NOT NULL,
           data TEXT NOT NULL, added_at TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3),
           PRIMARY KEY (playlist_id, song_id),
           FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE)`,
-        `song_stats (country CHAR(2) NOT NULL, day DATE NOT NULL, song_id VARCHAR(11) NOT NULL,
+        `avatars (user_id INT PRIMARY KEY, data MEDIUMBLOB NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`,
+      `song_stats (country CHAR(2) NOT NULL, day DATE NOT NULL, song_id VARCHAR(11) NOT NULL,
           views BIGINT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (country, day, song_id))`,
       ];
       for (const table of tables) {
@@ -112,30 +118,55 @@ export function createDbApi({ getClient, chartSongs }) {
   router.use(["/api/auth", "/api/me"], express.json({ limit: "20kb" }));
 
   const publicUser = "id, username, name, avatar, created_at";
-  const cleanUsername = (value) => String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
-  const validUsername = (value) => /^[\p{L}\p{N}_. ]{3,30}$/u.test(value);
+
+  const cleanName = (value) => String(value || "").trim().replace(/\s+/g, " ");
+  const validName = (value) => value.length >= 3 && value.length <= 50;
+
+  // "Ahmad Amin" -> ahmad.amin, ahmadamin, ahmad_amin, lalu ahmadamin9282, dst.
+  function* usernames(name) {
+    const words = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase().match(/[a-z0-9]+/g) ?? ["user"]; // nama non-latin jadi "user"
+    const joined = words.join("").slice(0, 24);
+    if (words.join("") !== "user") {
+      yield words.join(".").slice(0, 24);
+      if (words.length > 1) {
+        yield joined;
+        yield words.join("_").slice(0, 24);
+      }
+    }
+    for (let i = 0; i < 20; i++) yield `${joined}${1000 + Math.floor(Math.random() * 9000)}`;
+  }
 
   // Akun = perangkat + nama. Cocok keduanya: akun lama. Selain itu: akun baru (kosong)
   router.post("/api/auth/device", route(async (req, res) => {
     const key = String(req.body?.deviceKey || "");
-    const name = String(req.body?.username || "").trim().replace(/\s+/g, " ");
+    const name = cleanName(req.body?.name);
     if (!/^[\w-]{16,100}$/.test(key)) return fail(res, 400, "deviceKey tidak valid");
-    if (!validUsername(cleanUsername(name))) {
-      return fail(res, 400, "Nama 3-30 karakter: huruf, angka, spasi, _ .");
-    }
+    if (!validName(name)) return fail(res, 400, "Nama 3-50 karakter");
     const device = createHash("sha256").update(key).digest("hex");
-    const find = () => sql("SELECT id FROM users WHERE device = ? AND username = ?",
-      [device, cleanUsername(name)]);
 
-    const [user] = await find();
-    if (user) return res.json({ success: true, isNew: false, token: createSession(user.id) });
+    const find = async () => (await sql(
+      `SELECT ${publicUser} FROM users WHERE device = ? AND name = ?`, [device, name],
+    ))[0];
+    const send = (user, isNew) => res.status(isNew ? 201 : 200)
+      .json({ success: true, isNew, token: createSession(user.id), user });
 
+    const existing = await find();
+    if (existing) return send(existing, false);
     if (tooMany(`reg:${device}`)) return fail(res, 429, "Terlalu banyak percobaan");
-    const { insertId } = await sql(
-      "INSERT INTO users (username, name, device) VALUES (?, ?, ?)",
-      [cleanUsername(name), name, device],
-    );
-    res.status(201).json({ success: true, isNew: true, token: createSession(insertId) });
+
+    for (const username of usernames(name)) {
+      try {
+        await sql("INSERT INTO users (username, name, device) VALUES (?, ?, ?)",
+          [username, name, device]);
+        return send(await find(), true);
+      } catch (error) {
+        if (error.code !== "ER_DUP_ENTRY") throw error;
+        const same = await find(); // request ganda dari perangkat yang sama
+        if (same) return send(same, false);
+      }
+    }
+    fail(res, 409, "Gagal membuat username, coba lagi");
   }));
 
   // ===== Profil =====
@@ -147,11 +178,16 @@ export function createDbApi({ getClient, chartSongs }) {
 
   router.patch("/api/me", auth(async (req, res) => {
     const changes = {};
-    const { name, avatar } = req.body ?? {};
+    const { name, username, avatar } = req.body ?? {};
     if (name !== undefined) {
-      changes.name = String(name).trim().replace(/\s+/g, " ");
-      changes.username = cleanUsername(changes.name); // dipakai saat login
-      if (!validUsername(changes.username)) return fail(res, 400, "Nama tidak valid");
+      changes.name = cleanName(name); // nama baru dipakai saat login berikutnya
+      if (!validName(changes.name)) return fail(res, 400, "Nama tidak valid");
+    }
+    if (username !== undefined) {
+      changes.username = String(username).trim().toLowerCase();
+      if (!/^[a-z0-9_.]{3,30}$/.test(changes.username)) {
+        return fail(res, 400, "Username 3-30 karakter: a-z, 0-9, _ .");
+      }
     }
     if (avatar !== undefined) {
       changes.avatar = avatar ? String(avatar) : null;
@@ -166,6 +202,37 @@ export function createDbApi({ getClient, chartSongs }) {
       [...keys.map((k) => changes[k]), req.userId],
     );
     res.json({ success: true });
+  }));
+
+  // ===== Foto profil (disimpan di database, tanpa layanan luar) =====
+  router.post("/api/me/avatar",
+    express.raw({ type: "image/jpeg", limit: "200kb" }),
+    auth(async (req, res) => {
+      const image = req.body;
+      // cek isi file benar-benar JPEG, bukan cuma headernya
+      if (!Buffer.isBuffer(image) || image.length < 4 || image.readUIntBE(0, 3) !== 0xffd8ff) {
+        return fail(res, 400, "Kirim gambar JPEG (maks. 200 KB)");
+      }
+      await sql(
+        `INSERT INTO avatars (user_id, data) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE data = VALUES(data)`,
+        [req.userId, image],
+      );
+      // ?v= berubah tiap upload supaya gambar lama tidak dipakai dari cache
+      const avatar = `https://${req.get("host")}/api/avatar/${req.userId}?v=${Date.now()}`;
+      await sql("UPDATE users SET avatar = ? WHERE id = ?", [avatar, req.userId]);
+      res.json({ success: true, avatar });
+    }));
+
+  router.get("/api/avatar/:id", route(async (req, res) => {
+    const [row] = await sql("SELECT data FROM avatars WHERE user_id = ?", [String(req.params.id)]);
+    if (!row) return fail(res, 404, "Foto tidak ada");
+    res.set({
+      "Content-Type": "image/jpeg",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "public, max-age=31536000, immutable",
+    });
+    res.send(row.data);
   }));
 
   // ===== Lagu milik pengguna =====
@@ -217,20 +284,59 @@ export function createDbApi({ getClient, chartSongs }) {
   // ===== Playlist buatan sendiri =====
   router.get("/api/me/playlists", auth(async (req, res) => {
     const rows = await sql(
-      `SELECT p.id, p.name, COUNT(s.song_id) AS total FROM playlists p
+      `SELECT p.id, p.name, p.is_public, COUNT(s.song_id) AS total FROM playlists p
        LEFT JOIN playlist_songs s ON s.playlist_id = p.id
-       WHERE p.user_id = ? GROUP BY p.id, p.name ORDER BY p.id DESC`,
+       WHERE p.user_id = ? GROUP BY p.id, p.name, p.is_public ORDER BY p.id DESC`,
       [req.userId],
     );
-    res.json({ success: true, results: rows.map((r) => ({ ...r, total: Number(r.total) })) });
+    res.json({ success: true, results: rows.map(({ is_public, total, ...r }) =>
+      ({ ...r, total: Number(total), isPublic: Boolean(is_public) })) });
   }));
 
+  // default privat
   router.post("/api/me/playlists", auth(async (req, res) => {
     const name = String(req.body?.name || "").trim();
     if (!name || name.length > 100) return fail(res, 400, "Nama playlist tidak valid");
-    const { insertId } = await sql("INSERT INTO playlists (user_id, name) VALUES (?, ?)",
-      [req.userId, name]);
-    res.status(201).json({ success: true, id: insertId, name });
+    const isPublic = req.body?.isPublic === true;
+    const { insertId } = await sql(
+      "INSERT INTO playlists (user_id, name, is_public) VALUES (?, ?, ?)",
+      [req.userId, name, isPublic ? 1 : 0],
+    );
+    res.status(201).json({ success: true, id: insertId, name, isPublic });
+  }));
+
+  // ===== Playlist publik (tanpa login) =====
+  const publicSelect = `SELECT p.id, p.name, u.name AS owner, u.username,
+    COUNT(s.song_id) AS total FROM playlists p
+    JOIN users u ON u.id = p.user_id
+    LEFT JOIN playlist_songs s ON s.playlist_id = p.id
+    WHERE p.is_public = 1`;
+  const publicGroup = "GROUP BY p.id, p.name, u.name, u.username";
+  const toPublic = (r) => ({ ...r, total: Number(r.total), isPublic: true });
+
+  router.get("/api/playlists/public", route(async (req, res) => {
+    // playlist kosong tidak ditampilkan
+    const rows = await sql(
+      `${publicSelect} ${publicGroup} HAVING total > 0
+       ORDER BY p.id DESC LIMIT 50 OFFSET ${offsetOf(req)}`,
+    );
+    res.json({ success: true, total: rows.length, results: rows.map(toPublic) });
+  }));
+
+  router.get("/api/playlists/public/:pid", route(async (req, res) => {
+    const pid = String(req.params.pid);
+    const [playlist] = await sql(`${publicSelect} AND p.id = ? ${publicGroup}`, [pid]);
+    if (!playlist) return fail(res, 404, "Playlist tidak ditemukan");
+    const rows = await sql(
+      `SELECT data FROM playlist_songs WHERE playlist_id = ?
+       ORDER BY added_at LIMIT 50 OFFSET ${offsetOf(req)}`,
+      [pid],
+    );
+    res.json({
+      success: true,
+      playlist: toPublic(playlist),
+      results: rows.map((r) => JSON.parse(r.data)),
+    });
   }));
 
   // pastikan playlist milik pengguna yang login
@@ -241,10 +347,23 @@ export function createDbApi({ getClient, chartSongs }) {
     await handler(req, res, playlist.id);
   });
 
+  // ganti nama dan/atau publik-privat
   router.patch("/api/me/playlists/:pid", own(async (req, res, id) => {
-    const name = String(req.body?.name || "").trim();
-    if (!name || name.length > 100) return fail(res, 400, "Nama playlist tidak valid");
-    await sql("UPDATE playlists SET name = ? WHERE id = ?", [name, id]);
+    const { name, isPublic } = req.body ?? {};
+    const changes = {};
+    if (name !== undefined) {
+      changes.name = String(name).trim();
+      if (!changes.name || changes.name.length > 100) {
+        return fail(res, 400, "Nama playlist tidak valid");
+      }
+    }
+    if (typeof isPublic === "boolean") changes.is_public = isPublic ? 1 : 0;
+    const keys = Object.keys(changes);
+    if (!keys.length) return fail(res, 400, "Tidak ada yang diubah");
+    await sql(
+      `UPDATE playlists SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`,
+      [...keys.map((k) => changes[k]), id],
+    );
     res.json({ success: true });
   }));
 
